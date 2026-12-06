@@ -14,8 +14,6 @@ import {
   HelpCircle,
   ChevronDown,
   ChevronUp,
-  FileText,
-  Receipt,
   Smartphone,
   Clock,
   ShieldCheck,
@@ -38,7 +36,7 @@ interface SystemGuideModalProps {
   settings?: StoreSettings | null;
 }
 
-type GuideTab = 'tracking' | 'stages' | 'invoices' | 'expedite' | 'faq';
+type GuideTab = 'tracking' | 'stages' | 'expedite' | 'faq';
 
 export const SystemGuideModal: React.FC<SystemGuideModalProps> = ({
   isOpen,
@@ -115,7 +113,6 @@ export const SystemGuideModal: React.FC<SystemGuideModalProps> = ({
             {[
               { id: 'tracking', label: 'كيف أتتبع شحنتي؟', icon: Search },
               { id: 'stages', label: 'مراحل التوصيل الـ 8', icon: Truck },
-              { id: 'invoices', label: 'الفواتير وإثبات التسليم', icon: Receipt },
               { id: 'expedite', label: 'الشحن المستعجل والمكافآت', icon: Zap },
               { id: 'faq', label: 'الأسئلة الشائعة والدعم', icon: HelpCircle },
             ].map((tab) => {
@@ -270,48 +267,7 @@ export const SystemGuideModal: React.FC<SystemGuideModalProps> = ({
               </div>
             )}
 
-            {/* TAB 3: INVOICES & PROOF OF DELIVERY */}
-            {activeTab === 'invoices' && (
-              <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/40 flex items-start gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
-                    <Receipt className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-black text-blue-950 dark:text-blue-200">
-                      معاينة وتحميل فواتير الشراء وإثباتات التسليم الرسمية
-                    </h3>
-                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
-                      نوفر لك الشفافية التامة؛ حيث يمكنك عرض وطباعة فواتير مشترياتك وإثبات التسليم بضغطة زر:
-                    </p>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                  <div className="p-4 rounded-2xl bg-white dark:bg-[#132240] border border-slate-200 dark:border-slate-800 space-y-2">
-                    <div className="flex items-center gap-2 text-[#1A3668] dark:text-white font-black">
-                      <FileText className="w-4 h-4 text-[#C5A059]" />
-                      <span>فاتورة الشراء الأصلية للطلب</span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-300 leading-relaxed text-[11px]">
-                      ستجد في صفحة تفاصيل الشحنة بطاقة خاصة بفاتورة طلبك من المتجر (SHEIN أو Temu أو غيرها)، يمكنك معاينتها بجودة عالية أو تنزيلها كملف PDF رسمي.
-                    </p>
-                  </div>
-
-                  <div className="p-4 rounded-2xl bg-white dark:bg-[#132240] border border-slate-200 dark:border-slate-800 space-y-2">
-                    <div className="flex items-center gap-2 text-[#1A3668] dark:text-white font-black">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                      <span>إثبات التسليم (Proof of Delivery)</span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-300 leading-relaxed text-[11px]">
-                      عند استلامك للطرد من المندوب، يتم توثيق التسليم بإشعار رسمي وصورة إثبات استلامك يمكنك الاحتفاظ بها في أي وقت.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* TAB 4: VIP EXPEDITE & LOYALTY REWARDS */}
+            {/* TAB 3: VIP EXPEDITE & LOYALTY REWARDS */}
             {activeTab === 'expedite' && (
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/40 flex items-start gap-3">
@@ -364,7 +320,7 @@ export const SystemGuideModal: React.FC<SystemGuideModalProps> = ({
                     {
                       id: 'faq-1',
                       q: 'كيف أعرف رقم الشحنة الخاص بي؟',
-                      a: 'يتم إرسال رقم الشحنة (مثال: TS-2026-00125 أو TS202688921) فور تجهيز طردك وشحنه عبر رسالة واتساب أو رسالة نصية SMS، كما يظهر في فاتورة الشراء الإلكترونية، أو يمكنك إدخال رقم هاتفك فقط في تبويب "شحناتي" وستظهر جميع شحناتك فوراً.',
+                      a: 'يتم إرسال رقم الشحنة (مثال: TS-2026-00125 أو TS202688921) فور تجهيز طردك وشحنه عبر رسالة واتساب أو رسالة نصية SMS، أو يمكنك إدخال رقم هاتفك فقط في تبويب "شحناتي" وستظهر جميع شحناتك فوراً.',
                     },
                     {
                       id: 'faq-2',

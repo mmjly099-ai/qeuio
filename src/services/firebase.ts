@@ -39,7 +39,6 @@ import {
   ShipmentStatus,
   StoreSettings,
   Customer,
-  DeliveryInvoice,
   PointsLedgerEntry,
   LoyaltyReward,
   RewardRedemption,
@@ -55,6 +54,10 @@ import {
   sanitizeShipmentForCustomer,
   filterNotificationsForCustomer,
 } from '../utils/stageEngine';
+import {
+  stripInvoiceFieldsFromShipment,
+  stripInvoiceFieldsFromCustomer,
+} from '../utils/invoiceSanitizer';
 import {
   verifyFirestoreDatabaseId,
   logShipmentPathDiagnostic,
@@ -202,7 +205,6 @@ const PUBLIC_TRACKING_COLLECTION = 'public_tracking';
 const PUBLIC_PHONE_COLLECTION = 'public_phone_tracking';
 const SETTINGS_COLLECTION = 'settings';
 const CUSTOMERS_COLLECTION = 'customers';
-const INVOICES_COLLECTION = 'invoices';
 const POINTS_LEDGER_COLLECTION = 'points_ledger';
 const REWARDS_COLLECTION = 'rewards';
 const REDEMPTIONS_COLLECTION = 'redemptions';
@@ -699,21 +701,6 @@ function clampString(val: unknown, maxLen: number): string | undefined {
   return s.length > maxLen ? s.slice(0, maxLen) : s;
 }
 
-function stripOversizedDataUrls(obj: Record<string, any>, maxChars = 250_000): void {
-  const blobFields = [
-    'deliveryInvoiceImage',
-    'deliveryInvoicePdf',
-    'proofOfDeliveryImage',
-    'orderInvoiceUrl',
-    'orderInvoicePdf',
-  ];
-  for (const field of blobFields) {
-    if (typeof obj[field] === 'string' && obj[field].startsWith('data:') && obj[field].length > maxChars) {
-      delete obj[field];
-    }
-  }
-}
-
 function clampShipmentForFirestore(shipment: Shipment): Shipment {
   const nowIso = new Date().toISOString();
   const safeStatus: ShipmentStatus = VALID_STATUSES.includes(shipment.status) ? shipment.status : 'current';
@@ -756,22 +743,7 @@ function clampShipmentForFirestore(shipment: Shipment): Shipment {
     delete cloned.consolidatedSyncStatus;
   }
 
-  stripOversizedDataUrls(cloned, 220_000);
-  if (Array.isArray(cloned.additionalCustomers)) {
-    cloned.additionalCustomers = cloned.additionalCustomers.map((ac: Record<string, any>) => {
-      const next = { ...ac };
-      stripOversizedDataUrls(next, 150_000);
-      return next;
-    });
-  }
-  if (Array.isArray(cloned.orders)) {
-    cloned.orders = cloned.orders.map((ord: Record<string, any>) => {
-      const next = { ...ord };
-      stripOversizedDataUrls(next, 150_000);
-      return next;
-    });
-  }
-  return cloned as Shipment;
+  return stripInvoiceFieldsFromShipment(cloned) as Shipment;
 }
 
 // ==========================================
@@ -997,12 +969,13 @@ function buildSanitizedPublicEntry(
         isPhoneMatchLocal(o.customerPhone, matchedCustomer.phone)
     ) || orders[0] || null;
 
-  const rawSanitized = sanitizeShipmentForCustomer(shipment, matchedCustomer, matchedOrder);
+  const rawSanitized = stripInvoiceFieldsFromShipment(
+    sanitizeShipmentForCustomer(shipment, matchedCustomer, matchedOrder)
+  );
   const safeShipment = sanitizeForFirestore({ ...rawSanitized }) as Record<string, any>;
   delete safeShipment.additionalCustomers;
   delete safeShipment.notes;
   delete safeShipment.primaryOrderOverride;
-  stripOversizedDataUrls(safeShipment, 180_000);
   if (Array.isArray(safeShipment.orders)) {
     safeShipment.orders = safeShipment.orders.slice(0, 1);
   } else {
@@ -1014,10 +987,11 @@ function buildSanitizedPublicEntry(
     delete safeShipment.stages;
   }
 
-  const safeMatchedCustomer = sanitizeForFirestore({ ...matchedCustomer }) as Record<string, any>;
+  const safeMatchedCustomer = sanitizeForFirestore(
+    stripInvoiceFieldsFromCustomer({ ...matchedCustomer })
+  ) as Record<string, any>;
   delete safeMatchedCustomer.notes;
   delete safeMatchedCustomer.packageDetails;
-  stripOversizedDataUrls(safeMatchedCustomer, 180_000);
 
   const safeMatchedOrder = safeShipment.orders?.[0] || (matchedOrder ? sanitizeForFirestore(matchedOrder) : null);
 
@@ -1082,6 +1056,25 @@ function collectCustomersForShipment(shipment: Shipment): Array<{
  */
 // In-memory fingerprints of the last confirmed cloud state per shipment (skips redundant no-op writes)
 const lastSyncedShipmentFingerprints = new Map<string, string>();
+const lastSyncedCustomerFingerprints = new Map<string, string>();
+let lastSyncedSettingsFingerprint = '';
+
+function computeStableObjectFingerprint(obj: Record<string, any> | null | undefined, omit: string[] = ['updatedAt', 'lastSyncedAt']): string {
+  if (!obj || typeof obj !== 'object') return '';
+  const omitSet = new Set(omit);
+  const keys = Object.keys(obj).filter((k) => !omitSet.has(k) && obj[k] !== undefined).sort();
+  const normalized: Record<string, unknown> = {};
+  for (const k of keys) normalized[k] = obj[k];
+  return JSON.stringify(normalized);
+}
+
+// B4-B: TTL caches & in-flight deduplication to prevent redundant Firestore reads
+const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SHIPMENTS_COUNT_TTL_MS = 60 * 1000;
+let cachedSettingsEntry: { value: StoreSettings | null; expiresAt: number } | null = null;
+let cachedShipmentsCountEntry: { value: number; expiresAt: number } | null = null;
+let inFlightAllShipmentsPromise: Promise<Shipment[]> | null = null;
+let inFlightAllCustomersPromise: Promise<Customer[]> | null = null;
 
 // Single centralized bounded onSnapshot hub for /shipments (shared across App.tsx & AdminDashboard.tsx)
 const sharedShipmentSyncHub = createShipmentSyncHub({
@@ -1100,7 +1093,7 @@ const sharedShipmentSyncHub = createShipmentSyncHub({
         }
         const shipments: Shipment[] = [];
         snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as Shipment;
+          const data = stripInvoiceFieldsFromShipment(docSnap.data() as Shipment);
           if (data && data.id && data.trackingNumber) {
             shipments.push(data);
             lastSyncedShipmentFingerprints.set(data.id, computeShipmentContentFingerprint(data));
@@ -1187,50 +1180,90 @@ export const FirebaseStore = {
   },
 
   /**
-   * Aggregate total shipment count via getCountFromServer without loading full document bodies.
+   * Direct single-document read for a shipment by ID (1 Firestore read instead of full collection scan).
    */
-  async getShipmentsTotalCount(): Promise<number | null> {
+  async getShipmentById(id: string): Promise<Shipment | null> {
+    if (!id || !hasVerifiedFirebaseAdminAuth()) return null;
+    try {
+      const raw = await readDocResilient(SHIPMENTS_COLLECTION, id, {
+        requireAuth: true,
+        sdkTimeoutMs: 6000,
+        restTimeoutMs: 8000,
+      });
+      if (!raw || typeof raw !== 'object') return null;
+      const data = stripInvoiceFieldsFromShipment(raw as Shipment);
+      if (!data.id || !data.trackingNumber) return null;
+      lastSyncedShipmentFingerprints.set(data.id, computeShipmentContentFingerprint(data));
+      return data;
+    } catch (error) {
+      if (isTimeoutError(error) || isTransientNetworkError(error)) {
+        return null;
+      }
+      handleFirestoreError(error, OperationType.GET, `${SHIPMENTS_COLLECTION}/${id}`);
+    }
+  },
+
+  /**
+   * Aggregate total shipment count via getCountFromServer without loading full document bodies.
+   * Cached for 60 seconds to prevent repeated aggregation reads on re-renders.
+   */
+  async getShipmentsTotalCount(options?: { force?: boolean }): Promise<number | null> {
     if (!hasVerifiedFirebaseAdminAuth()) return null;
+    if (!options?.force && cachedShipmentsCountEntry && Date.now() < cachedShipmentsCountEntry.expiresAt) {
+      return cachedShipmentsCountEntry.value;
+    }
     try {
       const snap = await getCountFromServer(collection(db, SHIPMENTS_COLLECTION));
-      return snap.data().count;
+      const count = snap.data().count;
+      cachedShipmentsCountEntry = { value: count, expiresAt: Date.now() + SHIPMENTS_COUNT_TTL_MS };
+      return count;
     } catch {
-      return null;
+      return cachedShipmentsCountEntry ? cachedShipmentsCountEntry.value : null;
     }
   },
 
   /**
    * Fetch all shipments from Cloud Firestore using bounded cursor pagination (50/page, deduped).
+   * Deduplicates concurrent in-flight calls so simultaneous callers share a single read wave.
    */
   async getAllShipments(): Promise<Shipment[]> {
     if (!hasVerifiedFirebaseAdminAuth()) {
       return [];
     }
-    try {
-      const docs = await listCollectionResilient(SHIPMENTS_COLLECTION, {
-        requireAuth: true,
-        pageSize: DEFAULT_FIRESTORE_PAGE_SIZE,
-        maxPages: 40,
-        sdkTimeoutMs: 10000,
-        restTimeoutMs: 15000,
-      });
-      const list: Shipment[] = [];
-      for (const raw of docs) {
-        const data = raw as Shipment;
-        if (data && data.id && data.trackingNumber) {
-          list.push(data);
-          lastSyncedShipmentFingerprints.set(data.id, computeShipmentContentFingerprint(data));
-        }
-      }
-      return list;
-    } catch (error) {
-      if (isTimeoutError(error) || isTransientNetworkError(error)) {
-        const msg = error instanceof Error ? error.message : String(error || '');
-        console.warn(`[Firestore Sync] Transient read interruption on ${SHIPMENTS_COLLECTION}: ${msg}`);
-        throw error;
-      }
-      handleFirestoreError(error, OperationType.LIST, SHIPMENTS_COLLECTION);
+    if (inFlightAllShipmentsPromise) {
+      return inFlightAllShipmentsPromise;
     }
+    const task = (async (): Promise<Shipment[]> => {
+      try {
+        const docs = await listCollectionResilient(SHIPMENTS_COLLECTION, {
+          requireAuth: true,
+          pageSize: DEFAULT_FIRESTORE_PAGE_SIZE,
+          maxPages: 40,
+          sdkTimeoutMs: 10000,
+          restTimeoutMs: 15000,
+        });
+        const list: Shipment[] = [];
+        for (const raw of docs) {
+          const data = stripInvoiceFieldsFromShipment(raw as Shipment);
+          if (data && data.id && data.trackingNumber) {
+            list.push(data);
+            lastSyncedShipmentFingerprints.set(data.id, computeShipmentContentFingerprint(data));
+          }
+        }
+        return list;
+      } catch (error) {
+        if (isTimeoutError(error) || isTransientNetworkError(error)) {
+          const msg = error instanceof Error ? error.message : String(error || '');
+          console.warn(`[Firestore Sync] Transient read interruption on ${SHIPMENTS_COLLECTION}: ${msg}`);
+          throw error;
+        }
+        handleFirestoreError(error, OperationType.LIST, SHIPMENTS_COLLECTION);
+      } finally {
+        inFlightAllShipmentsPromise = null;
+      }
+    })();
+    inFlightAllShipmentsPromise = task;
+    return task;
   },
 
   /**
@@ -1333,9 +1366,15 @@ export const FirebaseStore = {
     if (!options?.skipPhoneIndex && affectedPhones.size > 0) {
       let masterList = options?.allShipments;
       if (!masterList) {
-        masterList = await this.getAllShipments().catch(() => [shipment]);
+        const cachedHub = sharedShipmentSyncHub.getLastSnapshot();
+        masterList =
+          cachedHub && cachedHub.length > 0
+            ? [...cachedHub]
+            : await this.getAllShipments().catch(() => [shipment]);
         if (!masterList.some((s) => s.id === shipment.id)) {
           masterList = [shipment, ...masterList];
+        } else {
+          masterList = masterList.map((s) => (s.id === shipment.id ? shipment : s));
         }
       }
       const phoneRes = await this.syncPublicPhoneIndexesForPhones(Array.from(affectedPhones), masterList, settings);
@@ -1383,15 +1422,9 @@ export const FirebaseStore = {
           ? buildMatchedCustomerForPrimary(s)
           : buildMatchedCustomerForSub(s, subMatch!);
         const built = buildSanitizedPublicEntry(s, matchedCust, [], [], settings);
-        const compactShip = { ...(built.safeShipment as Record<string, any>) };
-        stripOversizedDataUrls(compactShip, 0);
-        if (Array.isArray(compactShip.orders)) {
-          compactShip.orders = compactShip.orders.map((ord: Record<string, any>) => {
-            const cOrd = { ...ord };
-            stripOversizedDataUrls(cOrd, 0);
-            return cOrd;
-          });
-        }
+        const compactShip = stripInvoiceFieldsFromShipment({
+          ...(built.safeShipment as Record<string, any>),
+        });
         sanitizedList.push(compactShip as Shipment);
       }
 
@@ -1532,7 +1565,12 @@ export const FirebaseStore = {
     await Promise.allSettled(deletes);
 
     if (affectedPhones.length > 0) {
-      const list = remainingShipments ?? (await this.getAllShipments().catch(() => []));
+      const cachedHub = sharedShipmentSyncHub.getLastSnapshot();
+      const list =
+        remainingShipments ??
+        (cachedHub && cachedHub.length > 0
+          ? cachedHub.filter((s) => s.id !== shipment.id)
+          : await this.getAllShipments().catch(() => []));
       await this.syncPublicPhoneIndexesForPhones(affectedPhones, list);
     }
   },
@@ -1653,8 +1691,8 @@ export const FirebaseStore = {
         result: {
           success: true,
           statusCode: 200,
-          shipment: matchedDoc.shipment as Shipment,
-          matchedCustomer: matchedCust as ShipmentCustomer,
+          shipment: stripInvoiceFieldsFromShipment(matchedDoc.shipment as Shipment),
+          matchedCustomer: stripInvoiceFieldsFromCustomer(matchedCust as ShipmentCustomer),
           matchedOrder,
           events: Array.isArray(matchedDoc.events) ? matchedDoc.events : [],
           notifications: Array.isArray(matchedDoc.notifications) ? matchedDoc.notifications : [],
@@ -2510,16 +2548,25 @@ export const FirebaseStore = {
         announcement: clampString(settings.announcement, 1000),
         updatedAt: new Date().toISOString(),
       });
+      const fp = computeStableObjectFingerprint(clean);
+      if (fp && fp === lastSyncedSettingsFingerprint) {
+        return; // B4-B: No-op write skipped (0 Firestore writes)
+      }
       await setDoc(docRef, clean, { merge: true });
+      lastSyncedSettingsFingerprint = fp;
+      cachedSettingsEntry = { value: clean as StoreSettings, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   },
 
   /**
-   * Get settings from Cloud Firestore
+   * Get settings from Cloud Firestore (5-minute memory TTL cache to avoid repeated reads)
    */
-  async getSettings(): Promise<StoreSettings | null> {
+  async getSettings(options?: { force?: boolean }): Promise<StoreSettings | null> {
+    if (!options?.force && cachedSettingsEntry && Date.now() < cachedSettingsEntry.expiresAt) {
+      return cachedSettingsEntry.value;
+    }
     const path = `${SETTINGS_COLLECTION}/store_config`;
     try {
       const docRef = doc(db, SETTINGS_COLLECTION, 'store_config');
@@ -2532,11 +2579,39 @@ export const FirebaseStore = {
         if (data.announcement && /TOP STORE|توب ستور/.test(data.announcement)) {
           data.announcement = data.announcement.replace(/TOP STORE|توب ستور/g, 'Darp');
         }
+        lastSyncedSettingsFingerprint = computeStableObjectFingerprint(data as Record<string, any>);
+        cachedSettingsEntry = { value: data, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
         return data;
       }
+      cachedSettingsEntry = { value: null, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
       return null;
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, path);
+    }
+  },
+
+  /**
+   * Direct single-document read for a customer by ID (1 Firestore read instead of full collection scan).
+   */
+  async getCustomerById(id: string): Promise<Customer | null> {
+    if (!id || !hasVerifiedFirebaseAdminAuth()) return null;
+    try {
+      const raw = await readDocResilient(CUSTOMERS_COLLECTION, id, {
+        requireAuth: true,
+        sdkTimeoutMs: 6000,
+        restTimeoutMs: 8000,
+      });
+      if (!raw || typeof raw !== 'object') return null;
+      const customer = raw as Customer;
+      if (!customer.id && !customer.phone) return null;
+      const docId = customer.id || id;
+      lastSyncedCustomerFingerprints.set(docId, computeStableObjectFingerprint(customer as Record<string, any>));
+      return customer;
+    } catch (error) {
+      if (isTimeoutError(error) || isTransientNetworkError(error)) {
+        return null;
+      }
+      handleFirestoreError(error, OperationType.GET, `${CUSTOMERS_COLLECTION}/${id}`);
     }
   },
 
@@ -2559,6 +2634,11 @@ export const FirebaseStore = {
       const valid = page.items.filter(
         (data): data is Customer => Boolean(data && (data.id || data.phone))
       );
+      for (const c of valid) {
+        if (c.id) {
+          lastSyncedCustomerFingerprints.set(c.id, computeStableObjectFingerprint(c as Record<string, any>));
+        }
+      }
       return { ...page, items: valid };
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, CUSTOMERS_COLLECTION);
@@ -2566,25 +2646,36 @@ export const FirebaseStore = {
   },
 
   /**
-   * Fetch all customers from Cloud Firestore using bounded cursor pagination (50/page, deduped)
+   * Fetch all customers from Cloud Firestore using bounded cursor pagination (50/page, deduped).
+   * Deduplicates concurrent in-flight requests.
    */
   async getAllCustomers(): Promise<Customer[]> {
     if (!hasVerifiedFirebaseAdminAuth()) {
       return [];
     }
-    try {
-      const res = await fetchAllPaginatedWithDedup<Customer>(
-        (pageSize, afterCursor) => this.getCustomersPage({ pageSize, afterCursor }),
-        { pageSize: DEFAULT_FIRESTORE_PAGE_SIZE, maxPages: 40 }
-      );
-      return res.items;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, CUSTOMERS_COLLECTION);
+    if (inFlightAllCustomersPromise) {
+      return inFlightAllCustomersPromise;
     }
+    const task = (async (): Promise<Customer[]> => {
+      try {
+        const res = await fetchAllPaginatedWithDedup<Customer>(
+          (pageSize, afterCursor) => this.getCustomersPage({ pageSize, afterCursor }),
+          { pageSize: DEFAULT_FIRESTORE_PAGE_SIZE, maxPages: 40 }
+        );
+        return res.items;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, CUSTOMERS_COLLECTION);
+      } finally {
+        inFlightAllCustomersPromise = null;
+      }
+    })();
+    inFlightAllCustomersPromise = task;
+    return task;
   },
 
   /**
-   * Save or update a customer in Cloud Firestore
+   * Save or update a customer in Cloud Firestore.
+   * B4-B: Skips write completely when customer content fingerprint is unchanged.
    */
   async saveCustomer(customer: Customer): Promise<void> {
     if (!customer || (!customer.id && !customer.phone) || !hasVerifiedFirebaseAdminAuth()) return;
@@ -2607,7 +2698,12 @@ export const FirebaseStore = {
         notes: clampString(customer.notes, 1000),
         updatedAt: new Date().toISOString(),
       });
+      const fp = computeStableObjectFingerprint(clean);
+      if (fp && lastSyncedCustomerFingerprints.get(docId) === fp) {
+        return; // B4-B: Unchanged customer — skip redundant Firestore write
+      }
       await setDoc(docRef, clean, { merge: true });
+      lastSyncedCustomerFingerprints.set(docId, fp);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -2641,38 +2737,6 @@ export const FirebaseStore = {
       await deleteDoc(docRef);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  },
-
-  async saveInvoice(invoice: DeliveryInvoice): Promise<void> {
-    if (!invoice || !invoice.id || !hasVerifiedFirebaseAdminAuth()) return;
-    if (isQuotaCooldownActive()) {
-      throw new Error(`Quota exceeded: ${QUOTA_EXCEEDED_USER_MSG}`);
-    }
-    const docId = invoice.id.replace(/[^a-zA-Z0-9_\-]/g, '-').slice(0, 128);
-    const path = `${INVOICES_COLLECTION}/${docId}`;
-    try {
-      const docRef = doc(db, INVOICES_COLLECTION, docId);
-      const payload: Record<string, any> = sanitizeForFirestore({
-        ...invoice,
-        id: docId,
-        orderId: invoice.orderId || `ord-${invoice.shipmentId}-${invoice.customerId}`,
-        customerName: clampString(invoice.customerName || 'عميل Darp', 160) || 'عميل Darp',
-        customerPhone: clampString(invoice.customerPhone || '0000', 32) || '0000',
-        trackingNumber: clampString(invoice.trackingNumber || 'TS-00', 64) || 'TS-00',
-      });
-      if (typeof payload.proofUrl === 'string' && payload.proofUrl.startsWith('data:') && payload.proofUrl.length > 500_000) {
-        delete payload.proofUrl;
-      }
-      if (typeof payload.proofPhoto === 'string' && payload.proofPhoto.startsWith('data:') && payload.proofPhoto.length > 500_000) {
-        delete payload.proofPhoto;
-      }
-      if (typeof payload.proofPdf === 'string' && payload.proofPdf.startsWith('data:') && payload.proofPdf.length > 500_000) {
-        delete payload.proofPdf;
-      }
-      await setDoc(docRef, payload, { merge: true });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
     }
   },
 

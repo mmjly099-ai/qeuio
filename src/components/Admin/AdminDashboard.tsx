@@ -56,7 +56,6 @@ import {
   ShipmentStatus,
   StoreSettings,
   Customer,
-  DeliveryInvoice,
   ShipmentCustomer,
   CloudSyncState,
   EnvironmentAlignmentResult,
@@ -72,6 +71,13 @@ import {
   type FirestoreBackupRunResult,
   type LimitedReadCheckReport,
 } from '../../services/firestoreBackup';
+import {
+  buildFirestoreInvoiceCleanupPlanFromBackup,
+  executeFirestoreInvoiceCleanup,
+  type FirestoreInvoiceCleanupPlan,
+  type FirestoreInvoiceCleanupProgress,
+  type FirestoreInvoiceCleanupResult,
+} from '../../services/firestoreInvoiceCleanup';
 import { LocalStore } from '../../services/storage';
 import {
   ManualStageUpdateOptions,
@@ -90,12 +96,7 @@ import { AddOrderModal } from './AddOrderModal';
 import { EditShipmentModal } from './EditShipmentModal';
 import { DeleteShipmentModal } from './DeleteShipmentModal';
 import { ConsolidatedCustomersModal } from './ConsolidatedCustomersModal';
-import { DeliveryInvoicesTab } from './DeliveryInvoicesTab';
 import { CustomerRecordModal } from './CustomerRecordModal';
-import { DeliveryInvoiceModal } from '../Invoice/DeliveryInvoiceModal';
-import { CreateDeliveryInvoiceModal } from '../Invoice/CreateDeliveryInvoiceModal';
-import { UploadDeliveryProofModal } from './UploadDeliveryProofModal';
-import { UploadOrderInvoiceModal } from './UploadOrderInvoiceModal';
 import { AddCustomerModal } from './AddCustomerModal';
 import { ShipmentAnalyticsReports } from './ShipmentAnalyticsReports';
 import { SystemStressTestModal } from './SystemStressTestModal';
@@ -117,12 +118,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenGuide,
   onSettingsUpdated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'shipments' | 'reports' | 'invoices' | 'customers' | 'notifications' | 'stations' | 'settings'>('shipments');
+  const [activeTab, setActiveTab] = useState<'shipments' | 'reports' | 'customers' | 'notifications' | 'stations' | 'settings'>('shipments');
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [notifications, setNotifications] = useState<ShipmentNotification[]>([]);
   const [settings, setSettings] = useState<StoreSettings | null>(null);
   const [customersList, setCustomersList] = useState<Customer[]>([]);
-  const [invoicesList, setInvoicesList] = useState<DeliveryInvoice[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [customerSearchQuery, setCustomerSearchQuery] = useState<string>('');
@@ -153,6 +153,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [firestoreBackupError, setFirestoreBackupError] = useState<string | null>(null);
   const [isRunningLimitedReadCheck, setIsRunningLimitedReadCheck] = useState(false);
   const [limitedReadReport, setLimitedReadReport] = useState<LimitedReadCheckReport | null>(null);
+  const [invoiceCleanupPlan, setInvoiceCleanupPlan] = useState<FirestoreInvoiceCleanupPlan | null>(null);
+  const [confirmInvoiceCleanup, setConfirmInvoiceCleanup] = useState(false);
+  const [isRunningInvoiceCleanup, setIsRunningInvoiceCleanup] = useState(false);
+  const [invoiceCleanupProgress, setInvoiceCleanupProgress] = useState<FirestoreInvoiceCleanupProgress | null>(null);
+  const [invoiceCleanupResult, setInvoiceCleanupResult] = useState<FirestoreInvoiceCleanupResult | null>(null);
+  const [serverTotalShipmentsCount, setServerTotalShipmentsCount] = useState<number | null>(null);
 
   useEffect(() => {
     TrackingAPI.verifyEnvironmentAlignment()
@@ -389,13 +395,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Delivery Invoice & Customer Record Modals
-  const [activeInvoiceModal, setActiveInvoiceModal] = useState<DeliveryInvoice | null>(null);
-  const [isCreateInvoiceOpen, setIsCreateInvoiceOpen] = useState(false);
-  const [invoiceShipmentTarget, setInvoiceShipmentTarget] = useState<{ shipment: Shipment; customer?: any } | null>(null);
+  const handleBuildInvoiceCleanupDryRun = () => {
+    if (
+      !firestoreBackupResult ||
+      !firestoreBackupResult.manifest.isComplete ||
+      !firestoreBackupResult.integrityCheck.passed
+    ) {
+      showToast('يجب أولاً تصدير نسخة Firestore كاملة واجتياز فحص SHA-256 قبل الجرد.', 'error');
+      return;
+    }
+    try {
+      const payload = JSON.parse(firestoreBackupResult.backupJson);
+      const plan = buildFirestoreInvoiceCleanupPlanFromBackup(
+        payload,
+        firestoreBackupResult.manifest.backupSha256
+      );
+      setInvoiceCleanupPlan(plan);
+      setConfirmInvoiceCleanup(false);
+      setInvoiceCleanupResult(null);
+      showToast(
+        plan.totalAffectedDocs === 0
+          ? 'فحص Dry-Run: قاعدة Firestore نظيفة تماماً ولا تحتوي أي فواتير قديمة.'
+          : `فحص Dry-Run جاهز: ${plan.totalAffectedDocs} مستند يحتوي حقول فواتير (~${(plan.totalEstimatedBytes / 1024).toFixed(1)} KB).`,
+        'info'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر تحليل النسخة الاحتياطية.', 'error');
+    }
+  };
+
+  const handleExecuteFirestoreInvoiceCleanup = async () => {
+    if (!invoiceCleanupPlan || isRunningInvoiceCleanup) return;
+    setIsRunningInvoiceCleanup(true);
+    setInvoiceCleanupProgress(null);
+    try {
+      const res = await executeFirestoreInvoiceCleanup(invoiceCleanupPlan, {
+        batchSize: 10,
+        delayBetweenBatchesMs: 350,
+        onProgress: (evt) => setInvoiceCleanupProgress(evt),
+      });
+      setInvoiceCleanupResult(res);
+      setConfirmInvoiceCleanup(false);
+      if (res.totalOperationsFailed === 0) {
+        showToast(
+          `تم تنظيف Firestore بنجاح: حذف ${res.deletedInvoices} فاتورة وتنقية ${res.cleanedShipments} شحنة (~${(res.reclaimedEstimatedBytes / 1024).toFixed(1)} KB).`,
+          'success'
+        );
+      } else {
+        showToast(
+          `اكتمل التنظيف مع ${res.totalOperationsFailed} أخطاء. راجع التفاصيل داخل التقرير.`,
+          'error'
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر تنفيذ تنظيف Firestore.', 'error');
+    } finally {
+      setIsRunningInvoiceCleanup(false);
+      setInvoiceCleanupProgress(null);
+    }
+  };
+
+  // Customer Record Modal
   const [activeCustomerRecord, setActiveCustomerRecord] = useState<Customer | null>(null);
-  const [uploadProofShipment, setUploadProofShipment] = useState<Shipment | null>(null);
-  const [uploadOrderInvoiceShipment, setUploadOrderInvoiceShipment] = useState<Shipment | null>(null);
   const [isStressTestModalOpen, setIsStressTestModalOpen] = useState(false);
 
   // Push Notification state
@@ -426,12 +487,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const loadAllData = async (showSpinner: boolean = false) => {
     try {
       if (showSpinner) setIsLoading(true);
-      const [fetchedShipments, fetchedNotifs, fetchedSettings, fetchedCustomers, fetchedInvoices] = await Promise.all([
+      const [fetchedShipments, fetchedNotifs, fetchedSettings, fetchedCustomers] = await Promise.all([
         TrackingAPI.getAllShipments(),
         TrackingAPI.getNotifications(),
         TrackingAPI.getSettings(),
         TrackingAPI.getCustomers(),
-        TrackingAPI.getInvoices(),
       ]);
       setShipments(fetchedShipments);
       setConsolidatedModalShipment((prev) => {
@@ -455,10 +515,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         return Array.from(map.values());
       });
-      setInvoicesList(fetchedInvoices);
 
       const creds = TrackingAPI.getAdminCredentials();
       setAdminEmail(creds.email);
+      FirebaseStore.getShipmentsTotalCount()
+        .then((cnt) => {
+          if (typeof cnt === 'number' && cnt >= 0) setServerTotalShipmentsCount(cnt);
+        })
+        .catch(() => {});
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
     } finally {
@@ -562,7 +626,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       try {
         await runAutoFlush();
         await TrackingAPI.triggerAutoTransitionCheck().catch(() => {});
-        await loadAllData(false);
+        // B4-B: Skip redundant full collection re-reads while the centralized onSnapshot hub is active
+        const hubStats = FirebaseStore.getShipmentSyncHubStats();
+        if (force || hubStats.activeListeners === 0) {
+          await loadAllData(false);
+        }
       } finally {
         periodicInFlight = false;
       }
@@ -1063,38 +1131,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showToast('حدث خطأ أثناء حذف العميل', 'error');
       loadAllData(false);
     }
-  };
-
-  const handleOpenCreateInvoice = (shipment: Shipment, customer?: any) => {
-    setInvoiceShipmentTarget({ shipment, customer });
-    setIsCreateInvoiceOpen(true);
-  };
-
-  const handleViewShipmentInvoice = async (shipment: Shipment) => {
-    if (shipment.deliveryInvoiceId) {
-      const inv = await TrackingAPI.getInvoiceById(shipment.deliveryInvoiceId);
-      if (inv) {
-        setActiveInvoiceModal(inv);
-        return;
-      }
-    }
-    const match = invoicesList.find((i) => i.shipmentId === shipment.id || i.trackingNumber === shipment.trackingNumber);
-    if (match) {
-      setActiveInvoiceModal(match);
-    } else {
-      handleOpenCreateInvoice(shipment);
-    }
-  };
-
-  const handleUploadProofSuccess = (updatedShipment: Shipment, invoice?: DeliveryInvoice) => {
-    setShipments((prev) => prev.map((s) => (s.id === updatedShipment.id ? updatedShipment : s)));
-    if (invoice) {
-      setInvoicesList((prev) => {
-        const exists = prev.some((i) => i.id === invoice.id);
-        return exists ? prev.map((i) => (i.id === invoice.id ? invoice : i)) : [invoice, ...prev];
-      });
-    }
-    loadAllData();
   };
 
   const handleSendNotification = async (e: React.FormEvent) => {
@@ -1628,6 +1664,118 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ملاحظة مستقلة عن <span className="font-mono font-bold">admins</span>: قواعد الأمان تمنع{' '}
                 <span className="font-mono">list</span> على المجموعة (<span className="font-mono">allow list: if false</span>)؛ قراءة مستند المدير الحالي عبر <span className="font-mono">get</span> لا تعني تصدير كامل المجموعة.
               </p>
+
+              {/* B4-A Gated Firestore Legacy Invoice Cleanup (requires complete verified backup) */}
+              {firestoreBackupResult.manifest.isComplete &&
+                firestoreBackupResult.integrityCheck.passed && (
+                  <div className="mt-2 pt-2.5 border-t border-current/15 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-black text-[11px]">
+                        تنظيف الفواتير القديمة من Firestore (B4-A — محمي بالنسخة المتحققة):
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleBuildInvoiceCleanupDryRun}
+                        disabled={isRunningInvoiceCleanup}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-60"
+                      >
+                        فحص Dry-Run للفواتير القديمة (0 قراءة)
+                      </button>
+                    </div>
+
+                    {invoiceCleanupPlan && (
+                      <div className="bg-white/80 dark:bg-black/30 rounded-xl p-3 border border-amber-400/50 space-y-2 text-[11px]">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div>
+                            <span className="font-black block">مستندات /invoices</span>
+                            <span className="font-mono">{invoiceCleanupPlan.standaloneInvoiceIds.length}</span>
+                          </div>
+                          <div>
+                            <span className="font-black block">شحنات /shipments</span>
+                            <span className="font-mono">{invoiceCleanupPlan.shipmentOps.length}</span>
+                          </div>
+                          <div>
+                            <span className="font-black block">مرايا التتبع العام</span>
+                            <span className="font-mono">
+                              {invoiceCleanupPlan.publicTrackingOps.length +
+                                invoiceCleanupPlan.publicPhoneTrackingOps.length}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="font-black block">الحجم المسترد (تقديري)</span>
+                            <span className="font-mono">
+                              {(invoiceCleanupPlan.totalEstimatedBytes / 1024).toFixed(1)} KB
+                            </span>
+                          </div>
+                        </div>
+
+                        {invoiceCleanupPlan.totalAffectedDocs === 0 ? (
+                          <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                            ✓ قاعدة Firestore خالية تماماً من الفواتير القديمة وحقولها.
+                          </p>
+                        ) : !confirmInvoiceCleanup ? (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmInvoiceCleanup(true)}
+                            disabled={isRunningInvoiceCleanup}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-black text-[11px] cursor-pointer disabled:opacity-60"
+                          >
+                            طلب حذف {invoiceCleanupPlan.totalAffectedDocs} مستند/حقل فاتورة قديم نهائياً
+                          </button>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2 bg-rose-50 dark:bg-rose-950/40 border border-rose-400 rounded-lg p-2">
+                            <span className="font-black text-rose-800 dark:text-rose-200">
+                              تأكيد نهائي: سيتم حذف الفواتير القديمة فقط والإبقاء على جميع الشحنات والبيانات المالية.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleExecuteFirestoreInvoiceCleanup}
+                              disabled={isRunningInvoiceCleanup}
+                              className="px-3 py-1 rounded-md bg-rose-700 hover:bg-rose-800 text-white font-black cursor-pointer disabled:opacity-60 flex items-center gap-1"
+                            >
+                              {isRunningInvoiceCleanup && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              <span>
+                                {isRunningInvoiceCleanup && invoiceCleanupProgress
+                                  ? `جارٍ التنظيف (${invoiceCleanupProgress.completed}/${invoiceCleanupProgress.total})...`
+                                  : 'نعم، نفّذ التنظيف الآن'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmInvoiceCleanup(false)}
+                              disabled={isRunningInvoiceCleanup}
+                              className="px-2.5 py-1 rounded-md bg-slate-200 dark:bg-white/10 font-bold cursor-pointer"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        )}
+
+                        {invoiceCleanupResult && (
+                          <div className="rounded-lg p-2 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-400/50 space-y-1">
+                            <p className="font-black">
+                              نتيجة التنفيذ: حُذفت {invoiceCleanupResult.deletedInvoices} فاتورة | نُقّيت{' '}
+                              {invoiceCleanupResult.cleanedShipments} شحنة | نُقّيت{' '}
+                              {invoiceCleanupResult.cleanedPublicTracking +
+                                invoiceCleanupResult.cleanedPublicPhoneTracking}{' '}
+                              مرآة عامة | أخطاء: {invoiceCleanupResult.totalOperationsFailed} | المساحة المستردة: ~
+                              {(invoiceCleanupResult.reclaimedEstimatedBytes / 1024).toFixed(1)} KB
+                            </p>
+                            {invoiceCleanupResult.errors.length > 0 && (
+                              <ul className="list-disc list-inside text-rose-700 dark:text-rose-300 font-mono text-[10px]">
+                                {invoiceCleanupResult.errors.map((e, idx) => (
+                                  <li key={`${e.collection}-${e.docId}-${idx}`}>
+                                    {e.collection}/{e.docId}: {e.message}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
             </>
           )}
         </div>
@@ -1725,7 +1873,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
           <div>
             <span className="text-xs font-semibold text-[#1A3668]/70 dark:text-slate-300 block">إجمالي الشحنات</span>
-            <span className="text-xl font-black text-[#1A3668] dark:text-white">{totalCount}</span>
+            <span className="text-xl font-black text-[#1A3668] dark:text-white">
+              {serverTotalShipmentsCount !== null && serverTotalShipmentsCount > totalCount
+                ? serverTotalShipmentsCount
+                : totalCount}
+            </span>
+            {serverTotalShipmentsCount !== null && serverTotalShipmentsCount > totalCount && (
+              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 block">
+                جزئي: محمّل {totalCount} من {serverTotalShipmentsCount}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1780,8 +1937,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {[
           { id: 'shipments', label: 'إدارة الشحنات', icon: Package, count: shipments.length },
           { id: 'reports', label: 'التقارير البيانية والإحصائيات', icon: BarChart3 },
-          { id: 'invoices', label: 'فواتير التسليم والمالية', icon: FileText, count: invoicesList.length },
-          { id: 'customers', label: 'سجل العملاء والفواتير', icon: Users, count: customersList.length || new Set(shipments.map((s) => s.phone)).size },
+          { id: 'customers', label: 'سجل العملاء', icon: Users, count: customersList.length || new Set(shipments.map((s) => s.phone)).size },
           { id: 'notifications', label: 'الإشعارات', icon: Bell, count: notifications.length },
           { id: 'stations', label: 'المحطات والمسار', icon: MapPin },
           { id: 'settings', label: 'الإعدادات العامة', icon: SettingsIcon },
@@ -2173,42 +2329,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span>{1 + (s.additionalCustomers?.length || 0)} عملاء</span>
                             </button>
 
-                            {/* Order Invoice (Purchase Bill - PDF / Image) */}
-                            <button
-                              onClick={() => setUploadOrderInvoiceShipment(s)}
-                              className={`p-1.5 rounded-xl transition-colors cursor-pointer border ${
-                                s.orderInvoicePdf || s.orderInvoiceUrl
-                                  ? 'bg-[#1A3668] text-[#C5A059] border-[#C5A059]'
-                                  : 'bg-white dark:bg-[#132240] text-[#1A3668] dark:text-white border-slate-200 dark:border-slate-700 hover:border-[#C5A059]'
-                              }`}
-                              title={
-                                s.orderInvoicePdf
-                                  ? 'فاتورة الطلب الأصلية مرفقة (PDF)'
-                                  : s.orderInvoiceUrl
-                                  ? 'فاتورة الطلب الأصلية مرفقة (صورة)'
-                                  : 'رفع فاتورة الطلب الأصلية (فاتورة الشراء للمتجر)'
-                              }
-                            >
-                              <Receipt className="w-3.5 h-3.5" />
-                            </button>
-
-                            {/* Delivery Invoice / Proof */}
-                            <button
-                              onClick={() => setUploadProofShipment(s)}
-                              className={`p-1.5 rounded-xl transition-colors cursor-pointer border ${
-                                s.deliveryInvoicePdf || s.deliveryInvoiceImage || s.proofOfDeliveryImage
-                                  ? 'bg-[#C5A059] text-[#1A3668] border-[#1A3668]'
-                                  : 'bg-white dark:bg-[#132240] text-[#1A3668] dark:text-white border-slate-200 dark:border-slate-700 hover:border-[#C5A059]'
-                              }`}
-                              title={
-                                s.deliveryInvoicePdf || s.deliveryInvoiceImage || s.proofOfDeliveryImage
-                                  ? 'إثبات / فاتورة التسليم مرفقة'
-                                  : 'رفع إثبات أو فاتورة تسليم الطلب للعميل'
-                              }
-                            >
-                              {s.deliveryInvoicePdf ? <FileText className="w-3.5 h-3.5 text-[#1A3668]" /> : <Camera className="w-3.5 h-3.5" />}
-                            </button>
-
                             {/* Quick Delay Toggle Button */}
                             <button
                               onClick={() => handleToggleShipmentDelay(s)}
@@ -2281,18 +2401,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <ShipmentAnalyticsReports shipments={shipments} />
       )}
 
-      {/* TAB: INVOICES & FINANCIAL ACCOUNTING */}
-      {activeTab === 'invoices' && (
-        <DeliveryInvoicesTab
-          currentUser={currentUser}
-          shipments={shipments}
-          onViewInvoice={(inv) => setActiveInvoiceModal(inv)}
-          onCreateInvoiceForShipment={(s) => handleOpenCreateInvoice(s)}
-          onOpenShipment={onViewShipmentAsCustomer}
-        />
-      )}
-
-      {/* TAB 2: CUSTOMERS & INVOICE RECORDS */}
+      {/* TAB 2: CUSTOMERS RECORDS */}
       {activeTab === 'customers' && (
         <div className="bg-[#F3F4F6] dark:bg-[#132240] rounded-3xl p-5 sm:p-7 shadow-sm border border-slate-300 dark:border-[#C5A059]/30 space-y-5 transition-colors">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-slate-300 dark:border-[#C5A059]/20">
@@ -2415,9 +2524,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     s.clientName === cust.name ||
                     (s.additionalCustomers && s.additionalCustomers.some((ac) => ac.phone === cust.phone))
                 );
-                const custInvoices = invoicesList.filter(
-                  (inv) => inv.customerPhone === cust.phone || inv.customerId === cust.id
-                );
                 const lastShipment = custShipments[0];
 
                 return (
@@ -2444,11 +2550,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#1A3668]/10 text-[#1A3668] dark:text-[#C5A059] border border-[#1A3668]/20 dark:border-[#C5A059]/30">
                           {custShipments.length} شحنة
                         </span>
-                        {custInvoices.length > 0 && (
-                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#C5A059]/20 text-[#1A3668] dark:text-[#C5A059] border border-[#C5A059]/40">
-                            {custInvoices.length} فاتورة
-                          </span>
-                        )}
                       </div>
                     </div>
 
@@ -3590,64 +3691,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }}
       />
 
-      {/* Delivery Invoice View/Print Modal */}
-      <DeliveryInvoiceModal
-        invoice={activeInvoiceModal}
-        isOpen={!!activeInvoiceModal}
-        onClose={() => setActiveInvoiceModal(null)}
-        storeName={settings?.storeName}
-        logoUrl={settings?.logoUrl}
-      />
-
-      {/* Create Delivery Invoice Modal */}
-      <CreateDeliveryInvoiceModal
-        shipment={invoiceShipmentTarget?.shipment || null}
-        targetCustomer={invoiceShipmentTarget?.customer || null}
-        currentUser={currentUser}
-        isOpen={isCreateInvoiceOpen}
-        onClose={() => {
-          setIsCreateInvoiceOpen(false);
-          setInvoiceShipmentTarget(null);
-        }}
-        onSuccess={(newInv) => {
-          loadAllData();
-          setActiveInvoiceModal(newInv);
-        }}
-      />
-
       {/* Customer Record Drawer / Modal */}
       <CustomerRecordModal
         customer={activeCustomerRecord}
         isOpen={!!activeCustomerRecord}
         onClose={() => setActiveCustomerRecord(null)}
-        onViewInvoice={(inv) => setActiveInvoiceModal(inv)}
-        onCreateInvoiceForShipment={(s, c) => {
-          setActiveCustomerRecord(null);
-          setInvoiceShipmentTarget({ shipment: s, customer: c });
-          setIsCreateInvoiceOpen(true);
-        }}
         onOpenShipment={onViewShipmentAsCustomer}
-      />
-
-      {/* Upload Delivery Invoice Proof Photo Modal */}
-      <UploadDeliveryProofModal
-        isOpen={!!uploadProofShipment}
-        onClose={() => setUploadProofShipment(null)}
-        shipment={uploadProofShipment}
-        onSuccess={handleUploadProofSuccess}
-        currentUser={currentUser}
-      />
-
-      {/* Upload Order Invoice (Purchase Bill - PDF or Image) Modal */}
-      <UploadOrderInvoiceModal
-        isOpen={!!uploadOrderInvoiceShipment}
-        onClose={() => setUploadOrderInvoiceShipment(null)}
-        shipment={uploadOrderInvoiceShipment}
-        onSuccess={() => {
-          loadAllData();
-          setUploadOrderInvoiceShipment(null);
-        }}
-        currentUser={currentUser}
       />
 
       {/* Delete Shipment Modal (Single and Batch) */}

@@ -6,7 +6,6 @@ import {
   StoreSettings,
   AdminUser,
   AdminCredentials,
-  DeliveryInvoice,
   DeliveryAgent,
   AuditLog,
   PointsLedgerEntry,
@@ -21,7 +20,6 @@ import {
   INITIAL_DEMO_NOTIFICATIONS,
   DEFAULT_SETTINGS,
   DEFAULT_DELIVERY_AGENTS,
-  INITIAL_DEMO_INVOICES,
   INITIAL_DEMO_POINTS_LEDGER,
   INITIAL_DEMO_REDEMPTIONS,
   INITIAL_DEMO_REFERRALS,
@@ -35,6 +33,12 @@ import {
   buildCustomerStagesFromStageNumber,
   shouldSmartExcludeCustomer,
 } from '../utils/stageEngine';
+import {
+  purgeLegacyInvoiceLocalStorage,
+  stripInvoiceFieldsFromShipment,
+  stripInvoiceFieldsFromShipments,
+} from '../utils/invoiceSanitizer';
+import { safeLocalStorageSetItem } from '../utils/safeStorage';
 
 const STORAGE_KEYS = {
   SHIPMENTS: 'topstore_shipments_v1',
@@ -44,7 +48,6 @@ const STORAGE_KEYS = {
   CUSTOMERS: 'topstore_customers_v1',
   ADMIN_AUTH: 'topstore_admin_auth_v1',
   ADMIN_CREDENTIALS: 'topstore_admin_credentials_v1',
-  INVOICES: 'topstore_invoices_v1',
   AGENTS: 'topstore_agents_v1',
   AUDIT_LOGS: 'topstore_audit_logs_v1',
   POINTS_LEDGER: 'topstore_points_ledger_v1',
@@ -78,6 +81,8 @@ export function initializeStorage() {
   if (typeof window === 'undefined') return;
 
   try {
+    // B4-A: Always purge legacy invoice keys from browser localStorage
+    purgeLegacyInvoiceLocalStorage();
     if (!localStorage.getItem(STORAGE_KEYS.SHIPMENTS)) {
     localStorage.setItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(INITIAL_DEMO_SHIPMENTS));
   }
@@ -131,27 +136,11 @@ export function initializeStorage() {
     ];
     localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(defaultCustomers));
   }
-  if (!localStorage.getItem(STORAGE_KEYS.INVOICES)) {
-    localStorage.setItem(STORAGE_KEYS.INVOICES, JSON.stringify(INITIAL_DEMO_INVOICES));
-  }
   if (!localStorage.getItem(STORAGE_KEYS.AGENTS)) {
     localStorage.setItem(STORAGE_KEYS.AGENTS, JSON.stringify(DEFAULT_DELIVERY_AGENTS));
   }
   if (!localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS)) {
-    localStorage.setItem(
-      STORAGE_KEYS.AUDIT_LOGS,
-      JSON.stringify([
-        {
-          id: 'audit-001',
-          action: 'delivery_invoice_created',
-          targetType: 'invoice',
-          targetId: 'INV-2026-0820-001',
-          performedBy: 'أسامة السعيدي (مندوب)',
-          details: 'تم إصدار فاتورة تسليم للشحنة TS-2026-00152',
-          timestamp: '2026-08-20T17:00:00.000Z',
-        },
-      ])
-    );
+    localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify([]));
   }
   if (!localStorage.getItem(STORAGE_KEYS.POINTS_LEDGER)) {
     localStorage.setItem(STORAGE_KEYS.POINTS_LEDGER, JSON.stringify(INITIAL_DEMO_POINTS_LEDGER));
@@ -285,7 +274,10 @@ export const LocalStore = {
     initializeStorage();
     try {
       const data = localStorage.getItem(STORAGE_KEYS.SHIPMENTS);
-      let shipments: Shipment[] = data ? JSON.parse(data) : INITIAL_DEMO_SHIPMENTS;
+      const parsedRaw: Shipment[] = data ? JSON.parse(data) : INITIAL_DEMO_SHIPMENTS;
+      let shipments: Shipment[] = stripInvoiceFieldsFromShipments(
+        Array.isArray(parsedRaw) ? parsedRaw : INITIAL_DEMO_SHIPMENTS
+      );
 
       // Filter out tombstones to prevent resurrecting deleted shipments
       const deletedIds = new Set(this.getDeletedShipmentIds());
@@ -340,40 +332,24 @@ export const LocalStore = {
 
   saveShipments(shipments: Shipment[]): void {
     const deletedIds = new Set(this.getDeletedShipmentIds());
-    const valid = Array.isArray(shipments) ? shipments.filter((s) => !deletedIds.has(s.id)) : [];
-    try {
-      localStorage.setItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(valid));
-    } catch (err) {
-      // Fallback if base64 attachments exceed browser localStorage quota (~5MB)
-      try {
-        const compact = valid.map((s) => ({
-          ...s,
-          deliveryInvoiceImage: s.deliveryInvoiceImage?.startsWith('data:') ? undefined : s.deliveryInvoiceImage,
-          deliveryInvoicePdf: s.deliveryInvoicePdf?.startsWith('data:') ? undefined : s.deliveryInvoicePdf,
-          proofOfDeliveryImage: s.proofOfDeliveryImage?.startsWith('data:') ? undefined : s.proofOfDeliveryImage,
-          orderInvoiceUrl: s.orderInvoiceUrl?.startsWith('data:') ? undefined : s.orderInvoiceUrl,
-          orderInvoicePdf: s.orderInvoicePdf?.startsWith('data:') ? undefined : s.orderInvoicePdf,
-          additionalCustomers: s.additionalCustomers?.map((ac) => ({
-            ...ac,
-            orderInvoiceUrl: ac.orderInvoiceUrl?.startsWith('data:') ? undefined : ac.orderInvoiceUrl,
-            orderInvoicePdf: ac.orderInvoicePdf?.startsWith('data:') ? undefined : ac.orderInvoicePdf,
-          })),
-        }));
-        localStorage.setItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(compact));
-      } catch (innerErr) {
-        console.warn('LocalStorage quota exceeded while caching shipments:', innerErr, err);
-      }
+    const valid = Array.isArray(shipments)
+      ? stripInvoiceFieldsFromShipments(shipments.filter((s) => !deletedIds.has(s.id)))
+      : [];
+    const res = safeLocalStorageSetItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(valid));
+    if (!res.ok && res.error) {
+      console.warn('LocalStorage quota exceeded while caching shipments:', res.error);
     }
   },
 
   saveShipment(shipment: Shipment): void {
     if (!shipment || !shipment.id) return;
+    const sanitized = stripInvoiceFieldsFromShipment(shipment);
     const shipments = this.getShipments();
-    const idx = shipments.findIndex((s) => s.id === shipment.id);
+    const idx = shipments.findIndex((s) => s.id === sanitized.id);
     if (idx !== -1) {
-      shipments[idx] = shipment;
+      shipments[idx] = sanitized;
     } else {
-      shipments.unshift(shipment);
+      shipments.unshift(sanitized);
     }
     this.saveShipments(shipments);
   },
@@ -663,278 +639,6 @@ export const LocalStore = {
   },
 
   // ==========================================
-  // Invoices Management
-  // ==========================================
-  getInvoices(filters?: {
-    customerId?: string;
-    shipmentId?: string;
-    trackingNumber?: string;
-    agentId?: string;
-    paymentStatus?: string;
-    paymentMethod?: string;
-    search?: string;
-  }): DeliveryInvoice[] {
-    initializeStorage();
-    try {
-      const data = localStorage.getItem(STORAGE_KEYS.INVOICES);
-      let list: DeliveryInvoice[] = data ? JSON.parse(data) : INITIAL_DEMO_INVOICES;
-
-      if (filters) {
-        if (filters.customerId) {
-          list = list.filter((i) => i.customerId === filters.customerId);
-        }
-        if (filters.shipmentId) {
-          list = list.filter((i) => i.shipmentId === filters.shipmentId);
-        }
-        if (filters.trackingNumber) {
-          list = list.filter(
-            (i) => i.trackingNumber.trim().toUpperCase() === filters.trackingNumber!.trim().toUpperCase()
-          );
-        }
-        if (filters.agentId) {
-          list = list.filter((i) => i.agentId === filters.agentId);
-        }
-        if (filters.paymentStatus) {
-          list = list.filter((i) => i.paymentStatus === filters.paymentStatus);
-        }
-        if (filters.paymentMethod) {
-          list = list.filter((i) => i.paymentMethod === filters.paymentMethod);
-        }
-        if (filters.search && filters.search.trim()) {
-          const q = filters.search.trim().toLowerCase();
-          list = list.filter(
-            (i) =>
-              i.invoiceNumber.toLowerCase().includes(q) ||
-              i.trackingNumber.toLowerCase().includes(q) ||
-              (i.orderId && i.orderId.toLowerCase().includes(q)) ||
-              i.customerName.toLowerCase().includes(q) ||
-              i.customerPhone.includes(q) ||
-              i.agentName.toLowerCase().includes(q)
-          );
-        }
-      }
-
-      return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    } catch {
-      return INITIAL_DEMO_INVOICES;
-    }
-  },
-
-  getInvoiceById(id: string): DeliveryInvoice | undefined {
-    const list = this.getInvoices();
-    return list.find((i) => i.id === id || i.deliveryInvoiceId === id || i.invoiceNumber === id);
-  },
-
-  getInvoiceByShipmentId(shipmentId: string, phone?: string): DeliveryInvoice | undefined {
-    const list = this.getInvoices();
-    if (phone) {
-      return list.find(
-        (i) =>
-          (i.shipmentId === shipmentId || i.trackingNumber === shipmentId) &&
-          (arePhonesMatching(i.customerPhone, phone) || arePhonesMatching(i.recipientPhone, phone))
-      );
-    }
-    return list.find((i) => i.shipmentId === shipmentId || i.trackingNumber === shipmentId);
-  },
-
-  getInvoicesByCustomerId(customerId: string): DeliveryInvoice[] {
-    const list = this.getInvoices();
-    return list.filter((i) => i.customerId === customerId);
-  },
-
-  saveInvoice(
-    invoice: DeliveryInvoice,
-    user?: { id: string; name: string }
-  ): DeliveryInvoice {
-    const invoices = this.getInvoices();
-    const idx = invoices.findIndex((i) => i.id === invoice.id || i.invoiceNumber === invoice.invoiceNumber);
-
-    const nowIso = new Date().toISOString();
-    const updatedInvoice = {
-      ...invoice,
-      updatedAt: nowIso,
-    };
-
-    if (idx >= 0) {
-      invoices[idx] = updatedInvoice;
-    } else {
-      invoices.unshift(updatedInvoice);
-    }
-    localStorage.setItem(STORAGE_KEYS.INVOICES, JSON.stringify(invoices));
-
-    // Also update shipment/customer delivery status cleanly when marked delivered
-    if (invoice.deliveryStatus === 'delivered' && invoice.shipmentId) {
-      const shipment = this.getShipmentById(invoice.shipmentId);
-      if (shipment) {
-        const subs = shipment.additionalCustomers || [];
-        const targetCustId = (invoice as DeliveryInvoice & { targetCustomerId?: string }).targetCustomerId;
-        const isPrimaryExplicit =
-          targetCustId === 'primary' ||
-          (Boolean(shipment.customerId) && targetCustId === shipment.customerId);
-        const targetSub = !isPrimaryExplicit
-          ? targetCustId
-            ? subs.find((c) => c.id === targetCustId)
-            : !arePhonesMatching(shipment.phone, invoice.customerPhone)
-            ? subs.find(
-                (c) =>
-                  arePhonesMatching(c.phone, invoice.customerPhone) ||
-                  arePhonesMatching(c.phone, invoice.recipientPhone)
-              )
-            : undefined
-          : undefined;
-        const isSubCustomerOnly = Boolean(targetSub && subs.length > 0);
-        const deliveredAtIso = invoice.deliveryDate || nowIso;
-
-        if (isSubCustomerOnly && targetSub) {
-          shipment.additionalCustomers = subs.map((c) => {
-            if (c.id !== targetSub.id) return c;
-            return {
-              ...c,
-              isDelivered: true,
-              status: 'completed',
-              currentStageNumber: 8,
-              currentStage: 'تم التسليم بنجاح',
-              deliveryInvoiceId: invoice.id,
-              deliveryDate: deliveredAtIso,
-              isStageCustomized: true,
-              excludeFromAutoSync: true,
-              excludeReason: 'تم التسليم وإصدار فاتورة التسليم',
-              stages: buildCustomerStagesFromStageNumber(
-                shipment.stages,
-                8,
-                'completed',
-                c.stages,
-                deliveredAtIso,
-                shipment.origin,
-                c.orderLocation || c.deliveryAddress || shipment.destination,
-                true
-              ),
-              updatedAt: nowIso,
-            };
-          });
-          shipment.updatedAt = nowIso;
-          this.saveShipment(shipment);
-        } else {
-          const deliveredLocation =
-            shipment.orderLocation || shipment.destination || shipment.currentLocation;
-          const rebuiltStages = buildCustomerStagesFromStageNumber(
-            shipment.stages,
-            8,
-            'completed',
-            shipment.stages,
-            deliveredAtIso,
-            shipment.origin,
-            deliveredLocation,
-            true
-          );
-
-          shipment.status = 'completed';
-          shipment.currentStageNumber = 8;
-          shipment.currentStage = 'تم التسليم بنجاح';
-          shipment.currentLocation = deliveredLocation;
-          shipment.deliveryInvoiceId = invoice.id;
-          shipment.deliveredAt = deliveredAtIso;
-          shipment.deliveryDate = deliveredAtIso;
-          if (invoice.proofUrl) {
-            shipment.deliveryInvoiceImage = invoice.proofUrl;
-            shipment.proofOfDeliveryImage = invoice.proofUrl;
-          }
-          shipment.totalAmount = invoice.totalAmount;
-          shipment.paidAmount = invoice.paidAmount;
-          shipment.remainingAmount = invoice.remainingAmount;
-          shipment.stages = rebuiltStages;
-          if (subs.length > 0) {
-            shipment.additionalCustomers = subs.map((ac) => {
-              if (shouldSmartExcludeCustomer(ac).exclude) {
-                return ac;
-              }
-              return {
-                ...ac,
-                isDelivered: true,
-                status: 'completed',
-                currentStageNumber: 8,
-                currentStage: 'تم التسليم بنجاح',
-                deliveryInvoiceId: ac.deliveryInvoiceId || invoice.id,
-                deliveryDate: ac.deliveryDate || deliveredAtIso,
-                stages: buildCustomerStagesFromStageNumber(
-                  rebuiltStages,
-                  8,
-                  'completed',
-                  ac.stages,
-                  deliveredAtIso,
-                  shipment.origin,
-                  ac.orderLocation || ac.deliveryAddress || shipment.destination,
-                  true
-                ),
-                updatedAt: nowIso,
-              };
-            });
-          }
-          shipment.updatedAt = nowIso;
-          this.saveShipment(shipment);
-
-          this.addEvent({
-            id: `evt-del-${Date.now()}`,
-            shipmentId: shipment.id,
-            type: 'delivery',
-            title: 'تم تسليم الطلب',
-            description: `تم تسليم الطلب بنجاح بواسطة المندوب ${invoice.agentName}.`,
-            stage: 'المرحلة 8: التوصيل إلى العميل',
-            createdAt: nowIso,
-            createdBy: user?.name || invoice.agentName,
-          });
-
-          if (!shipment.silentNotifications) {
-            this.addNotification({
-              id: `notif-del-${Date.now()}`,
-              shipmentId: shipment.id,
-              trackingNumber: shipment.trackingNumber,
-              title: '🎉 تم تسليم طلبك',
-              message: 'تم تسليم طلبك بنجاح. شكرًا لاختيارك Darp ❤️',
-              type: 'delivery',
-              createdAt: nowIso,
-              isRead: false,
-              notificationKey: `${shipment.id}_delivery_completed`,
-            });
-          }
-        }
-      }
-    }
-
-    // Add invoice created event
-    if (invoice.shipmentId) {
-      this.addEvent({
-        id: `evt-inv-${Date.now()}`,
-        shipmentId: invoice.shipmentId,
-        type: 'delivery_invoice_created',
-        title: 'تم إنشاء فاتورة تسليم',
-        description: `تم إصدار فاتورة تسليم الطلب رقم (${invoice.invoiceNumber}) بمبلغ ${invoice.totalAmount.toLocaleString()} ريال.`,
-        stage: 'المرحلة 8: التوصيل إلى العميل',
-        createdAt: nowIso,
-        createdBy: user?.name || invoice.agentName,
-      });
-    }
-
-    // Add audit log
-    this.addAuditLog(
-      'delivery_invoice_created',
-      'invoice',
-      invoice.id,
-      user?.name || invoice.agentName,
-      `إصدار فاتورة تسليم برقم ${invoice.invoiceNumber} للشحنة ${invoice.trackingNumber}`
-    );
-
-    // Sync to backend asynchronously
-    fetch('/api/invoices', {
-      method: 'POST',
-      headers: getStoredAdminHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ ...updatedInvoice, user }),
-    }).catch((err) => console.warn('Server sync invoice error:', err));
-
-    return updatedInvoice;
-  },
-
-  // ==========================================
   // Agents Management
   // ==========================================
   getAgents(): DeliveryAgent[] {
@@ -979,7 +683,7 @@ export const LocalStore = {
 
   addAuditLog(
     action: string,
-    targetType: 'shipment' | 'invoice' | 'customer' | 'settings',
+    targetType: 'shipment' | 'customer' | 'settings',
     targetId: string,
     performedBy: string,
     details: string

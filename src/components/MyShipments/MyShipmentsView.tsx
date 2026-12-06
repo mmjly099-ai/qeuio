@@ -23,10 +23,10 @@ import {
   Home,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Shipment, ShipmentNotification, StoreSettings, DeliveryInvoice } from '../../types';
+import { Shipment, ShipmentNotification, StoreSettings } from '../../types';
 import { TrackingAPI, cleanPhoneNumber } from '../../services/api';
+import { deduplicateCustomerShipmentsByTracking } from '../../services/customerShipmentsCache';
 import { resolveEffectiveShipmentForCustomer } from '../../utils/stageEngine';
-import { DeliveryInvoiceModal } from '../Invoice/DeliveryInvoiceModal';
 import { MyShipmentsSkeleton } from '../Skeletons/MyShipmentsSkeleton';
 
 const isPhoneMatching = (p1?: string, p2?: string): boolean => {
@@ -77,8 +77,6 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
 
   // Shipments & Stats
   const [shipments, setShipments] = useState<Shipment[]>([]);
-  const [customerInvoices, setCustomerInvoices] = useState<DeliveryInvoice[]>([]);
-  const [selectedInvoiceModal, setSelectedInvoiceModal] = useState<DeliveryInvoice | null>(null);
   const [stats, setStats] = useState({
     total: 0,
     current: 0,
@@ -93,22 +91,25 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
   const [sortBy, setSortBy] = useState<'priority' | 'date_desc' | 'status' | 'update'>('priority');
   const [pageLimit, setPageLimit] = useState(6);
 
-  // Fetch shipments when verifiedPhone is set
-  const fetchShipments = async (phoneToFetch: string, silent = false) => {
+  // Fetch shipments on-demand when MyShipmentsView mounts or user switches phone
+  const fetchShipments = async (phoneToFetch: string, silent = false, force = false) => {
     if (!phoneToFetch) return;
     if (!silent) setIsLoading(true);
     setErrorMsg(null);
 
     try {
-      const [res, invoices] = await Promise.all([
-        TrackingAPI.getShipmentsByPhone(phoneToFetch),
-        TrackingAPI.getInvoicesByCustomerPhone(phoneToFetch).catch(() => []),
-      ]);
-      setCustomerInvoices(invoices || []);
+      const res = await TrackingAPI.getShipmentsByPhone(phoneToFetch, { force, compact: true });
       if (res.success) {
-        setShipments(res.shipments);
-        setStats(res.stats);
-        if (res.shipments.length === 0) {
+        const uniqueShipments = deduplicateCustomerShipmentsByTracking(res.shipments, phoneToFetch);
+        setShipments(uniqueShipments);
+        setStats({
+          total: uniqueShipments.length,
+          current: uniqueShipments.filter((s) => s.status === 'current').length,
+          delayed: uniqueShipments.filter((s) => s.status === 'delayed').length,
+          completed: uniqueShipments.filter((s) => s.status === 'completed').length,
+          pending: uniqueShipments.filter((s) => s.status === 'pending' || s.status === 'paused').length,
+        });
+        if (uniqueShipments.length === 0) {
           setErrorMsg('لا توجد شحنات مرتبطة بهذا الرقم.');
         }
       } else {
@@ -153,6 +154,7 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
     } catch {
       // ignore
     }
+    TrackingAPI.invalidateCustomerShipmentsCache(verifiedPhone);
     setVerifiedPhone('');
     setPhoneInput('');
     setShipments([]);
@@ -248,7 +250,8 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
 
   // Filtered & Sorted Shipments using the customer's resolved stage/status inside consolidated shipments
   const resolvedShipments = useMemo(() => {
-    return shipments.map((s) => {
+    const unique = deduplicateCustomerShipmentsByTracking(shipments, verifiedPhone);
+    return unique.map((s) => {
       const matchedCust = isPhoneMatching(s.phone, verifiedPhone)
         ? undefined
         : s.additionalCustomers?.find((c) => isPhoneMatching(c.phone, verifiedPhone));
@@ -500,7 +503,7 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
               type="button"
               onClick={() => {
                 setIsRefreshing(true);
-                fetchShipments(verifiedPhone, true);
+                fetchShipments(verifiedPhone, true, true);
               }}
               disabled={isRefreshing}
               className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold transition-all flex items-center gap-1.5 active:scale-95 border border-transparent dark:border-slate-700 cursor-pointer"
@@ -878,27 +881,6 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
                       <span className="text-[10px] text-slate-400 dark:text-slate-500">
                         آخر تحديث: {formatDateAr(eff.updatedAt)}
                       </span>
-
-                      {(() => {
-                        const inv = customerInvoices.find(
-                          (i) => i.shipmentId === s.id || i.trackingNumber === s.trackingNumber
-                        );
-                        if (!inv) return null;
-                        return (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedInvoiceModal(inv);
-                            }}
-                            className="px-2.5 py-1 rounded-xl bg-[#1A3668] hover:bg-[#132649] text-white text-[11px] font-bold transition-all flex items-center gap-1 border border-[#C5A059] shadow-xs cursor-pointer"
-                            title="عرض وطباعة فاتورة تسليم الطلب"
-                          >
-                            <FileText className="w-3 h-3 text-[#C5A059]" />
-                            <span>فاتورة التسليم</span>
-                          </button>
-                        );
-                      })()}
                     </div>
 
                     <button
@@ -929,15 +911,6 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
           </button>
         </div>
       )}
-
-      {/* Delivery Invoice View / Download Modal */}
-      <DeliveryInvoiceModal
-        invoice={selectedInvoiceModal}
-        isOpen={!!selectedInvoiceModal}
-        onClose={() => setSelectedInvoiceModal(null)}
-        storeName={settings?.storeName}
-        logoUrl={settings?.logoUrl}
-      />
 
     </div>
   );

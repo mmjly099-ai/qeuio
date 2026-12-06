@@ -490,7 +490,6 @@ describe('Universal Tracking & Customer Matching Rules', () => {
       vi.spyOn(LocalStore, 'getPointsLedger').mockReturnValue([]);
       vi.spyOn(LocalStore, 'getRedemptions').mockReturnValue([]);
       vi.spyOn(LocalStore, 'getReferrals').mockReturnValue([]);
-      vi.spyOn(LocalStore, 'getInvoices').mockReturnValue([]);
       vi.spyOn(LocalStore, 'getLoyaltySettings').mockReturnValue({} as any);
       vi.spyOn(LocalStore, 'getSettings').mockReturnValue({ requirePhoneVerification: true } as any);
       vi.spyOn(LocalStore, 'getAdminAuth').mockReturnValue(null);

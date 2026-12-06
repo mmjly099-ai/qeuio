@@ -1,6 +1,7 @@
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
+import zlib from 'zlib';
 import { GoogleGenAI } from '@google/genai';
 import { serverDb, ServerDatabase, isPhoneMatching } from './server/db';
 import {
@@ -20,6 +21,10 @@ import {
   stripInternalCustomerFields,
 } from './server/firestorePublic';
 import { verifyFirebaseAdminBearer, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  projectShipmentForCustomerList,
+  deduplicateCustomerShipmentsByTracking,
+} from './src/services/customerShipmentsCache.ts';
 
 const PORT = 3000;
 const SESSION_SECRET =
@@ -141,6 +146,30 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
     if (!token) return false;
     return activeSessions.has(token) || isValidSignedAdminToken(token);
   };
+
+  // B4-B: Lightweight built-in gzip compression for /api JSON responses >= 1KB (zero extra deps)
+  app.use('/api', (req, res, next) => {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (!acceptEnc.includes('gzip')) return next();
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      try {
+        const serialized = JSON.stringify(body);
+        if (serialized && Buffer.byteLength(serialized, 'utf8') >= 1024 && !res.headersSent) {
+          const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          return res.send(compressed);
+        }
+      } catch {
+        // Fall back to standard JSON if compression fails
+      }
+      return origJson(body);
+    }) as typeof res.json;
+    next();
+  });
 
   // Lazy on-demand PostgreSQL Cloud SQL hydration (only runs once on first API request)
   app.use('/api', async (_req, _res, next) => {
@@ -530,7 +559,7 @@ ${
   // Public Customer Lookup by Phone (Unified Firestore + local seed, rate-limited, strictly sanitized)
   app.post('/api/track/by-phone', publicTrackRateLimit, async (req, res) => {
     try {
-      const { phone, orderId } = req.body || {};
+      const { phone, orderId, limit: rawLimit, offset: rawOffset, compact } = req.body || {};
       if (typeof phone !== 'string' || phone.trim().length < 4 || phone.length > 32) {
         return res.status(400).json({
           success: false,
@@ -562,18 +591,45 @@ ${
         }
       }
 
-      const shipments = Array.from(mergedMap.values());
-      if (shipments.length === 0 && localResult.statusCode !== 200) {
+      const allScopedShipments = deduplicateCustomerShipmentsByTracking(
+        Array.from(mergedMap.values()),
+        phone
+      );
+      if (allScopedShipments.length === 0 && localResult.statusCode !== 200) {
         return res.status(localResult.statusCode).json(localResult);
       }
 
       const stats = {
-        total: shipments.length,
-        current: shipments.filter((s) => s.status === 'current').length,
-        delayed: shipments.filter((s) => s.status === 'delayed').length,
-        completed: shipments.filter((s) => s.status === 'completed').length,
-        pending: shipments.filter((s) => s.status === 'pending' || s.status === 'paused').length,
+        total: allScopedShipments.length,
+        current: allScopedShipments.filter((s) => s.status === 'current').length,
+        delayed: allScopedShipments.filter((s) => s.status === 'delayed').length,
+        completed: allScopedShipments.filter((s) => s.status === 'completed').length,
+        pending: allScopedShipments.filter((s) => s.status === 'pending' || s.status === 'paused').length,
       };
+
+      // Optional pagination & compact list projection (backward-compatible)
+      const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : NaN;
+      const parsedOffset = rawOffset !== undefined ? Number(rawOffset) : 0;
+      let sliced = allScopedShipments;
+      let pagination:
+        | { total: number; limit: number; offset: number; hasMore: boolean; nextOffset: number | null }
+        | undefined;
+
+      if (Number.isFinite(parsedLimit) && parsedLimit > 0) {
+        const limit = Math.min(100, Math.max(1, Math.floor(parsedLimit)));
+        const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.floor(parsedOffset) : 0;
+        sliced = allScopedShipments.slice(offset, offset + limit);
+        const hasMore = offset + sliced.length < allScopedShipments.length;
+        pagination = {
+          total: allScopedShipments.length,
+          limit,
+          offset,
+          hasMore,
+          nextOffset: hasMore ? offset + sliced.length : null,
+        };
+      }
+
+      const shipments = compact === true ? sliced.map((s) => projectShipmentForCustomerList(s)) : sliced;
 
       return res.json({
         success: true,
@@ -581,6 +637,7 @@ ${
         phone: localResult.phone || phone,
         shipments,
         stats,
+        ...(pagination ? { pagination } : {}),
       });
     } catch (err) {
       console.error('Error in POST /api/track/by-phone:', err);
@@ -658,8 +715,24 @@ ${
   // Admin-Protected Shipment Management Routes
   // ==========================================
 
-  app.get('/api/shipments', requireAdminAuth, (_req, res) => {
+  app.get('/api/shipments', requireAdminAuth, (req, res) => {
     const shipments = db.getShipments();
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : NaN;
+    const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+    res.setHeader('X-Total-Count', String(shipments.length));
+    if (Number.isFinite(rawLimit) && rawLimit > 0) {
+      const limit = Math.min(200, Math.max(1, Math.floor(rawLimit)));
+      const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+      const items = shipments.slice(offset, offset + limit);
+      const hasMore = offset + items.length < shipments.length;
+      const nextOffset = hasMore ? offset + items.length : null;
+      res.setHeader('X-Has-More', String(hasMore));
+      if (nextOffset !== null) res.setHeader('X-Next-Offset', String(nextOffset));
+      if (req.query.format === 'envelope') {
+        return res.json({ items, total: shipments.length, hasMore, nextOffset, limit, offset });
+      }
+      return res.json(items);
+    }
     res.json(shipments);
   });
 
@@ -916,82 +989,6 @@ ${
     });
   });
 
-  // Upload / Update Delivery Invoice File (Admin only)
-  const handleUploadDeliveryInvoiceFile = (req: express.Request, res: express.Response) => {
-    const { id } = req.params;
-    const {
-      image,
-      file,
-      pdf,
-      fileDataUrl,
-      deliveryDate,
-      recipientName,
-      recipientPhone,
-      notes,
-      markAsDelivered,
-      targetCustomerId,
-      fileType,
-      fileName,
-      fileSize,
-      user,
-    } = req.body;
-    const rawFile = image || file || pdf || fileDataUrl;
-    if (!rawFile) {
-      return res.status(400).json({ error: 'ملف أو صورة فاتورة تسليم الطلب مطلوبة' });
-    }
-    const result = db.uploadDeliveryInvoiceImage(
-      id,
-      rawFile,
-      {
-        deliveryDate,
-        recipientName,
-        recipientPhone,
-        notes,
-        markAsDelivered,
-        targetCustomerId,
-        fileType,
-        fileName,
-        fileSize,
-      },
-      user
-    );
-    if (!result.success) {
-      return res.status(400).json(result);
-    }
-    res.json(result);
-  };
-
-  app.post('/api/shipments/:id/delivery-invoice-image', requireAdminAuth, handleUploadDeliveryInvoiceFile);
-  app.post('/api/shipments/:id/delivery-invoice-file', requireAdminAuth, handleUploadDeliveryInvoiceFile);
-
-  app.delete('/api/shipments/:id/delivery-invoice-image', requireAdminAuth, (req, res) => {
-    const { id } = req.params;
-    const result = db.removeDeliveryInvoiceImage(id, req.body?.user);
-    res.json(result);
-  });
-
-  // Order Invoice API Routes (Admin only)
-  app.post('/api/shipments/:id/order-invoice', requireAdminAuth, (req, res) => {
-    const { id } = req.params;
-    const { fileDataUrl, file, fileType, fileName, fileSize, notes, user } = req.body;
-    const rawFile = fileDataUrl || file;
-    if (!rawFile) {
-      return res.status(400).json({ error: 'ملف أو صورة فاتورة الطلب مطلوب' });
-    }
-    const result = db.uploadOrderInvoice(id, rawFile, { fileType, fileName, fileSize, notes }, user);
-    if (!result.success) {
-      return res.status(400).json(result);
-    }
-    res.json(result);
-  });
-
-  app.delete('/api/shipments/:id/order-invoice', requireAdminAuth, (req, res) => {
-    const { id } = req.params;
-    const user = req.body?.user;
-    const result = db.removeOrderInvoice(id, user);
-    res.json(result);
-  });
-
   app.post('/api/shipments/sync', requireAdminAuth, (req, res) => {
     const { shipments } = req.body;
     if (Array.isArray(shipments)) {
@@ -1106,6 +1103,7 @@ ${
   // Settings routes
   app.get('/api/settings', (_req, res) => {
     const settings = db.getSettings();
+    res.setHeader('Cache-Control', 'private, max-age=30');
     res.json(settings);
   });
 
@@ -1115,65 +1113,28 @@ ${
   });
 
   // ==========================================
-  // Delivery Invoices API Routes
-  // ==========================================
-
-  app.get('/api/invoices', requireAdminAuth, (req, res) => {
-    const { customerId, shipmentId, trackingNumber, agentId, paymentStatus, paymentMethod, search } = req.query;
-    const invoices = db.getInvoices({
-      customerId: customerId as string,
-      shipmentId: shipmentId as string,
-      trackingNumber: trackingNumber as string,
-      agentId: agentId as string,
-      paymentStatus: paymentStatus as string,
-      paymentMethod: paymentMethod as string,
-      search: search as string,
-    });
-    res.json(invoices);
-  });
-
-  app.get('/api/invoices/:id', (req, res) => {
-    const invoice = db.getInvoiceById(req.params.id);
-    if (!invoice) {
-      return res.status(404).json({ error: 'فاتورة التسليم غير موجودة' });
-    }
-    if (!isAdminRequest(req)) {
-      const phone = (req.query.phone || req.headers['x-customer-phone']) as string | undefined;
-      if (!phone || (!isPhoneMatching(invoice.customerPhone, phone) && !isPhoneMatching(invoice.recipientPhone, phone))) {
-        return res.status(403).json({ error: 'غير مصرح لك بالوصول إلى فاتورة عميل آخر.' });
-      }
-    }
-    res.json(invoice);
-  });
-
-  app.get('/api/invoices/shipment/:shipmentId', (req, res) => {
-    const phone = (req.query.phone || req.headers['x-customer-phone']) as string | undefined;
-    if (!isAdminRequest(req) && !phone) {
-      return res.status(403).json({ error: 'مطلوب رقم هاتف العميل للتحقق من ملكية الفاتورة' });
-    }
-    const invoice = db.getInvoiceByShipmentId(req.params.shipmentId, phone);
-    if (!invoice) {
-      return res.status(404).json({ error: 'لا توجد فاتورة تسليم لهذه الشحنة' });
-    }
-    res.json(invoice);
-  });
-
-  app.post('/api/invoices', requireAdminAuth, (req, res) => {
-    const { user, ...invoiceData } = req.body;
-    const result = db.createDeliveryInvoice(invoiceData, user);
-    if (!result.success) {
-      return res.status(400).json({ error: result.error, invoice: result.invoice });
-    }
-    res.status(201).json(result);
-  });
-
-  // ==========================================
   // Customers Directory API Routes (Admin Only)
   // ==========================================
 
   app.get('/api/customers', requireAdminAuth, (req, res) => {
     const search = req.query.search as string | undefined;
     const customers = db.getCustomers(search);
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : NaN;
+    const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
+    res.setHeader('X-Total-Count', String(customers.length));
+    if (Number.isFinite(rawLimit) && rawLimit > 0) {
+      const limit = Math.min(200, Math.max(1, Math.floor(rawLimit)));
+      const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+      const items = customers.slice(offset, offset + limit);
+      const hasMore = offset + items.length < customers.length;
+      const nextOffset = hasMore ? offset + items.length : null;
+      res.setHeader('X-Has-More', String(hasMore));
+      if (nextOffset !== null) res.setHeader('X-Next-Offset', String(nextOffset));
+      if (req.query.format === 'envelope') {
+        return res.json({ items, total: customers.length, hasMore, nextOffset, limit, offset });
+      }
+      return res.json(items);
+    }
     res.json(customers);
   });
 
@@ -1183,7 +1144,6 @@ ${
       return res.status(404).json({ error: 'العميل غير موجود' });
     }
 
-    const invoices = db.getInvoicesByCustomerId(customer.id);
     const allShipments = db.getShipments();
     const shipments = allShipments.filter(
       (s) =>
@@ -1194,7 +1154,6 @@ ${
 
     res.json({
       customer,
-      invoices,
       shipments,
     });
   });
@@ -1243,49 +1202,6 @@ ${
       return res.json(logs.filter((l) => l.targetId === targetId));
     }
     res.json(logs);
-  });
-
-  // ==========================================
-  // Delivery Invoices & Operations Reports (Admin Only)
-  // ==========================================
-
-  app.get('/api/reports/invoices', requireAdminAuth, (_req, res) => {
-    const invoices = db.getInvoices();
-    const totalInvoices = invoices.length;
-    const totalAmount = invoices.reduce((acc, i) => acc + (i.totalAmount || 0), 0);
-    const totalPaid = invoices.reduce((acc, i) => acc + (i.paidAmount || 0), 0);
-    const totalRemaining = invoices.reduce((acc, i) => acc + (i.remainingAmount || 0), 0);
-    const totalDeliveryFees = invoices.reduce((acc, i) => acc + (i.deliveryFee || 0), 0);
-
-    const byPaymentMethod: Record<string, number> = {};
-    const byPaymentStatus: Record<string, number> = { paid: 0, partial: 0, unpaid: 0 };
-    const byAgent: Record<string, { count: number; totalAmount: number; totalPaid: number }> = {};
-
-    invoices.forEach((inv) => {
-      byPaymentMethod[inv.paymentMethod] = (byPaymentMethod[inv.paymentMethod] || 0) + 1;
-      if (inv.paymentStatus in byPaymentStatus) {
-        byPaymentStatus[inv.paymentStatus] += 1;
-      }
-
-      const agent = inv.agentName || 'غير محدد';
-      if (!byAgent[agent]) {
-        byAgent[agent] = { count: 0, totalAmount: 0, totalPaid: 0 };
-      }
-      byAgent[agent].count += 1;
-      byAgent[agent].totalAmount += inv.totalAmount || 0;
-      byAgent[agent].totalPaid += inv.paidAmount || 0;
-    });
-
-    res.json({
-      totalInvoices,
-      totalAmount,
-      totalPaid,
-      totalRemaining,
-      totalDeliveryFees,
-      byPaymentMethod,
-      byPaymentStatus,
-      byAgent,
-    });
   });
 
   // ==========================================

@@ -64,7 +64,6 @@ import {
   revertConsolidatedSelectionStage,
   ensureConsolidatedOrders,
 } from '../../utils/stageEngine';
-import { UploadOrderInvoiceModal } from './UploadOrderInvoiceModal';
 import { EditConsolidatedCustomerModal } from './EditConsolidatedCustomerModal';
 
 const STORE_OPTIONS = [
@@ -143,18 +142,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     const paid = newPaidAmount === '' ? 0 : Number(newPaidAmount) || 0;
     return Math.max(0, total - paid);
   }, [newTotalAmount, newPaidAmount]);
-
-  // New Customer Invoice Upload State
-  const newInvoiceFileInputRef = useRef<HTMLInputElement>(null);
-  const [newInvoiceFile, setNewInvoiceFile] = useState<string | null>(null);
-  const [newInvoiceFileName, setNewInvoiceFileName] = useState('');
-  const [newInvoiceFileSize, setNewInvoiceFileSize] = useState(0);
-  const [newInvoiceFileType, setNewInvoiceFileType] = useState<'image' | 'pdf'>('pdf');
-  const [newInvoiceNotes, setNewInvoiceNotes] = useState('');
-
-  // Individual Customer Invoice Modal State
-  const [selectedInvoiceCustomer, setSelectedInvoiceCustomer] = useState<ShipmentCustomer | null>(null);
-  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
 
   // Smart Bulk Update Dialog State (Full vs Exclude Customers vs Specific Targets)
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
@@ -506,13 +493,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     exceptionalOverrideBy?: string;
     exceptionalNote?: string;
     differsFromMasterStage?: boolean;
-    orderInvoiceUrl?: string;
-    orderInvoicePdf?: string;
-    orderInvoiceFileType?: 'image' | 'pdf';
-    orderInvoiceFileName?: string;
-    orderInvoiceFileSize?: number;
-    orderInvoiceUploadedAt?: string;
-    orderInvoiceNotes?: string;
   }> = [
     (() => {
       const pOverride = shipment.primaryOrderOverride?.isExceptionalOverride
@@ -562,13 +542,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           pOverride?.differsFromMasterStage ||
             effStageNum !== shipment.currentStageNumber
         ),
-        orderInvoiceUrl: shipment.orderInvoiceUrl,
-        orderInvoicePdf: shipment.orderInvoicePdf,
-        orderInvoiceFileType: shipment.orderInvoiceFileType,
-        orderInvoiceFileName: shipment.orderInvoiceFileName,
-        orderInvoiceFileSize: shipment.orderInvoiceFileSize,
-        orderInvoiceUploadedAt: shipment.orderInvoiceUploadedAt,
-        orderInvoiceNotes: shipment.orderInvoiceNotes,
       };
     })(),
     ...(shipment.additionalCustomers || []).map((c) => {
@@ -613,13 +586,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         differsFromMasterStage: Boolean(
           c.differsFromMasterStage || stageNum !== shipment.currentStageNumber
         ),
-        orderInvoiceUrl: c.orderInvoiceUrl,
-        orderInvoicePdf: c.orderInvoicePdf,
-        orderInvoiceFileType: c.orderInvoiceFileType,
-        orderInvoiceFileName: c.orderInvoiceFileName,
-        orderInvoiceFileSize: c.orderInvoiceFileSize,
-        orderInvoiceUploadedAt: c.orderInvoiceUploadedAt,
-        orderInvoiceNotes: c.orderInvoiceNotes,
       };
     }),
   ];
@@ -639,57 +605,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
       .replace(/[^\d+]/g, '');
     setNewPhone(normalized);
-  };
-
-  const handleNewInvoiceFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    setNewInvoiceFileType(isPdf ? 'pdf' : 'image');
-    setNewInvoiceFileName(file.name);
-    setNewInvoiceFileSize(file.size);
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      if (typeof ev.target?.result === 'string') {
-        setNewInvoiceFile(ev.target.result);
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleOpenCustomerInvoice = (cust: typeof allCustomers[0]) => {
-    const targetCust: ShipmentCustomer = {
-      id: cust.isPrimary ? 'primary' : cust.id,
-      name: cust.name,
-      phone: cust.phone,
-      orderLocation: cust.orderLocation,
-      deliveryAddress: cust.orderLocation,
-      shipmentSource: cust.shipmentSource,
-      orderWebsite: cust.shipmentSource,
-      customerOrderNumber: cust.customerOrderNumber,
-      orderDate: cust.orderDate,
-      packageDetails: cust.packageDetails,
-      itemsCount: cust.itemsCount,
-      totalAmount: cust.totalAmount,
-      paidAmount: cust.paidAmount,
-      remainingAmount: cust.remainingAmount,
-      notes: cust.notes,
-      currentStageNumber: cust.currentStageNumber,
-      currentStage: cust.currentStage,
-      status: cust.status,
-      isDelivered: cust.isDelivered,
-      orderInvoiceUrl: cust.orderInvoiceUrl,
-      orderInvoicePdf: cust.orderInvoicePdf,
-      orderInvoiceFileType: cust.orderInvoiceFileType,
-      orderInvoiceFileName: cust.orderInvoiceFileName,
-      orderInvoiceFileSize: cust.orderInvoiceFileSize,
-      orderInvoiceUploadedAt: cust.orderInvoiceUploadedAt,
-      orderInvoiceNotes: cust.orderInvoiceNotes,
-    };
-    setSelectedInvoiceCustomer(targetCust);
-    setIsInvoiceModalOpen(true);
   };
 
   const handleAddCustomer = async (e?: React.FormEvent, keepOpen: boolean = false) => {
@@ -724,7 +639,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     const currentList = shipment.additionalCustomers || [];
     const stageConf = DEFAULT_STAGE_CONFIG.find((s) => s.stageNumber === newStartStage) || DEFAULT_STAGE_CONFIG[0];
 
-    const isPdf = newInvoiceFileType === 'pdf' || (newInvoiceFile?.startsWith('data:application/pdf') ?? false);
     const effectiveSource =
       newShipmentSource === 'متجر آخر' ? newCustomSource.trim() || 'متجر آخر' : newShipmentSource.trim() || 'SHEIN';
     const cleanId = effectivePhone.replace(/\D/g, '').slice(-6) || String(Date.now()).slice(-6);
@@ -772,17 +686,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       isStageCustomized: isCustomStartStage,
       excludeFromAutoSync: isCustomStartStage,
       excludeReason: isCustomStartStage ? `مرحلة مخصصة عند الإضافة (#${newStartStage})` : undefined,
-      orderInvoiceUrl: newInvoiceFile || undefined,
-      orderInvoicePdf: isPdf ? newInvoiceFile || undefined : undefined,
-      orderInvoiceFileType: newInvoiceFile ? (isPdf ? 'pdf' : 'image') : undefined,
-      orderInvoiceFileName: newInvoiceFile
-        ? newInvoiceFileName || (isPdf ? `فاتورة-شراء-${effectiveName}.pdf` : `فاتورة-شراء-${effectiveName}.jpg`)
-        : undefined,
-      orderInvoiceFileSize: newInvoiceFile ? newInvoiceFileSize : undefined,
-      orderInvoiceUploadedAt: newInvoiceFile ? now : undefined,
-      orderInvoiceNotes: newInvoiceFile
-        ? newInvoiceNotes.trim() || 'تم إرفاق فاتورة الشراء عند إضافة العميل'
-        : undefined,
       updatedAt: now,
     };
 
@@ -815,11 +718,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     setNewPaidAmount('');
     setNewNotes('');
     setNewStartStage(1);
-    setNewInvoiceFile(null);
-    setNewInvoiceFileName('');
-    setNewInvoiceFileSize(0);
-    setNewInvoiceFileType('pdf');
-    setNewInvoiceNotes('');
 
     if (keepOpen) {
       setTimeout(() => {
@@ -913,13 +811,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         status: nextStatus,
         controlMode: nextStatus === 'paused' ? 'paused' : (shipment.controlMode === 'paused' ? 'automatic' : shipment.controlMode),
         stages: rebuiltPrimaryStages,
-        orderInvoiceUrl: updatedCust.orderInvoiceUrl,
-        orderInvoicePdf: updatedCust.orderInvoicePdf,
-        orderInvoiceFileType: updatedCust.orderInvoiceFileType,
-        orderInvoiceFileName: updatedCust.orderInvoiceFileName,
-        orderInvoiceFileSize: updatedCust.orderInvoiceFileSize,
-        orderInvoiceUploadedAt: updatedCust.orderInvoiceUploadedAt,
-        orderInvoiceNotes: updatedCust.orderInvoiceNotes,
         ...(isDelivered
           ? {
               deliveredAt: shipment.deliveredAt || now,
@@ -1893,82 +1784,19 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                 </div>
               </div>
 
-              {/* 5. Notes & Purchase Invoice Upload */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-bold text-[#1A3668] mb-1 flex items-center gap-1">
-                    <FileText className="w-3.5 h-3.5 text-[#C5A059]" />
-                    <span>ملاحظات إضافية عن العميل (اختياري)</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={newNotes}
-                    onChange={(e) => setNewNotes(e.target.value)}
-                    placeholder="مثال: يفضل التوصيل مساءً، عميل دائم VIP"
-                    className="w-full h-10 px-3 rounded-xl bg-[#F3F4F6] border border-slate-300 text-xs font-bold text-[#1A3668] focus:bg-white focus:ring-2 focus:ring-[#C5A059] outline-none"
-                  />
-                </div>
-
-                {/* Purchase Invoice Attachment Section */}
-                <div className="p-3 rounded-2xl bg-white border border-[#C5A059]/40 shadow-2xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-[#1A3668] text-[#C5A059] flex items-center justify-center shrink-0">
-                      <FileText className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <span className="text-xs font-bold text-[#1A3668] block truncate">
-                        فاتورة الشراء الخاصة بالعميل (PDF أو صورة)
-                      </span>
-                      <p className="text-[11px] text-[#1A3668]/70 truncate">
-                        {newInvoiceFile ? (
-                          <span className="font-semibold text-emerald-700 flex items-center gap-1">
-                            <Check className="w-3 h-3 text-emerald-600" />
-                            تم إرفاق: {newInvoiceFileName} ({Math.round(newInvoiceFileSize / 1024)} ك.ب)
-                          </span>
-                        ) : (
-                          'إرفاق فاتورة الشراء الأصلية لهذا العميل (اختياري)'
-                        )}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
-                    <input
-                      type="file"
-                      ref={newInvoiceFileInputRef}
-                      accept="image/*,application/pdf"
-                      className="hidden"
-                      onChange={handleNewInvoiceFileChange}
-                    />
-
-                    {newInvoiceFile && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setNewInvoiceFile(null);
-                          setNewInvoiceFileName('');
-                          setNewInvoiceFileSize(0);
-                        }}
-                        className="px-2.5 py-1.5 rounded-xl border border-red-200 text-red-700 bg-red-50 text-[11px] font-bold hover:bg-red-100 cursor-pointer transition-colors"
-                      >
-                        إزالة
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => newInvoiceFileInputRef.current?.click()}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
-                        newInvoiceFile
-                          ? 'bg-[#1A3668] text-white border border-[#C5A059]'
-                          : 'bg-[#C5A059] hover:bg-[#b08d47] text-[#1A3668] shadow-xs'
-                      }`}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>{newInvoiceFile ? 'تغيير' : 'إرفاق فاتورة 📄'}</span>
-                    </button>
-                  </div>
-                </div>
+              {/* 5. Notes */}
+              <div className="pt-1">
+                <label className="block text-xs font-bold text-[#1A3668] mb-1 flex items-center gap-1">
+                  <FileText className="w-3.5 h-3.5 text-[#C5A059]" />
+                  <span>ملاحظات إضافية عن العميل (اختياري)</span>
+                </label>
+                <input
+                  type="text"
+                  value={newNotes}
+                  onChange={(e) => setNewNotes(e.target.value)}
+                  placeholder="مثال: يفضل التوصيل مساءً، عميل دائم VIP"
+                  className="w-full h-10 px-3 rounded-xl bg-[#F3F4F6] border border-slate-300 text-xs font-bold text-[#1A3668] focus:bg-white focus:ring-2 focus:ring-[#C5A059] outline-none"
+                />
               </div>
 
               {/* Action Buttons Bar */}
@@ -2527,13 +2355,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                 isDelivered: shipment.status === 'completed',
                                 deliveryDate: shipment.deliveryDate || shipment.deliveredAt,
                                 stages: shipment.stages,
-                                orderInvoiceUrl: shipment.orderInvoiceUrl,
-                                orderInvoicePdf: shipment.orderInvoicePdf,
-                                orderInvoiceFileType: shipment.orderInvoiceFileType,
-                                orderInvoiceFileName: shipment.orderInvoiceFileName,
-                                orderInvoiceFileSize: shipment.orderInvoiceFileSize,
-                                orderInvoiceUploadedAt: shipment.orderInvoiceUploadedAt,
-                                orderInvoiceNotes: shipment.orderInvoiceNotes,
                               });
                             } else {
                               const found = shipment.additionalCustomers?.find((c) => c.id === cust.id);
@@ -2545,28 +2366,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                         >
                           <Edit2 className="w-3.5 h-3.5 text-[#C5A059]" />
                           <span>تعديل</span>
-                        </button>
-
-                        {/* Purchase Invoice Button (زر إضافة / إدارة فاتورة الشراء) */}
-                        <button
-                          onClick={() => handleOpenCustomerInvoice(cust)}
-                          className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer border ${
-                            cust.orderInvoicePdf || cust.orderInvoiceUrl
-                              ? 'bg-[#1A3668] text-[#C5A059] border-[#C5A059] shadow-xs'
-                              : 'bg-[#C5A059]/20 hover:bg-[#C5A059]/30 text-[#1A3668] border-[#C5A059]/50 shadow-xs'
-                          }`}
-                          title={
-                            cust.orderInvoicePdf || cust.orderInvoiceUrl
-                              ? 'عرض أو تعديل فاتورة الشراء الأصلية للعميل (مرفقة ✓)'
-                              : 'إضافة ورفع فاتورة الشراء للعميل (PDF أو صورة)'
-                          }
-                        >
-                          <FileText className="w-3.5 h-3.5 text-[#C5A059]" />
-                          <span>
-                            {cust.orderInvoicePdf || cust.orderInvoiceUrl
-                              ? 'فاتورة الشراء ✓'
-                              : 'إضافة فاتورة الشراء'}
-                          </span>
                         </button>
 
                         {/* Dedicated Mode 2 Individual Exceptional Order Update Button */}
@@ -2827,27 +2626,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           </div>
         </motion.div>
       </div>
-
-      {/* Upload Order Invoice (Purchase Bill) Modal for selected customer */}
-      {isInvoiceModalOpen && shipment && (
-        <UploadOrderInvoiceModal
-          isOpen={isInvoiceModalOpen}
-          onClose={() => {
-            setIsInvoiceModalOpen(false);
-            setSelectedInvoiceCustomer(null);
-          }}
-          shipment={shipment}
-          targetCustomer={selectedInvoiceCustomer}
-          onSuccess={(updated) => {
-            onShipmentUpdated(updated);
-            setIsInvoiceModalOpen(false);
-            setSelectedInvoiceCustomer(null);
-            setSuccessToast('✓ تم تحديث وحفظ فاتورة الشراء بنجاح');
-            setTimeout(() => setSuccessToast(null), 3000);
-          }}
-          currentUser={currentUser}
-        />
-      )}
 
       {/* Edit Customer Modal */}
       {editingCustomer && (

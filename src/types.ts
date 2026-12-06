@@ -123,7 +123,6 @@ export interface ShipmentCustomer {
   status?: ShipmentStatus; // حالة طرد العميل
   notes?: string;
   isDelivered?: boolean; // تم التسليم للعميل بشكل فردي
-  deliveryInvoiceId?: string; // معرف فاتورة التسليم إن وجدت
   deliveryDate?: string;
   deliveryAddress?: string;
   orderLocation?: string; // موقع الطلب
@@ -137,14 +136,6 @@ export interface ShipmentCustomer {
   remainingAmount?: number;
   totalAmount?: number;
   paidAmount?: number;
-  // تفاصيل فاتورة الشراء / الطلب الخاصة بهذا العميل
-  orderInvoiceUrl?: string;
-  orderInvoicePdf?: string;
-  orderInvoiceFileType?: 'image' | 'pdf';
-  orderInvoiceFileName?: string;
-  orderInvoiceFileSize?: number;
-  orderInvoiceUploadedAt?: string;
-  orderInvoiceNotes?: string;
   // سجل مراحل العميل المستقلة وحالة التخصيص والاستثناء الذكي والتحديث الفردي
   stages?: ShipmentStage[];
   isStageCustomized?: boolean;
@@ -178,7 +169,6 @@ export interface ShipmentOrder {
   stageDurationDays: number;
   isDelivered: boolean;
   deliveryDate?: string;
-  deliveryInvoiceId?: string;
   orderLocation?: string;
   shipmentSource?: string;
   packageDetails?: string;
@@ -259,25 +249,6 @@ export interface Shipment {
   expeditedAt?: string;
   expediteReason?: string;
   silentNotifications?: boolean; // كتم إشعارات العملاء لهذه الشحنة بدون علمهم
-  // تفاصيل فاتورة الطلب الأصلية (فاتورة الشراء / طلب المتجر - صورة أو PDF)
-  orderInvoiceUrl?: string; // رابط أو Data URL لصورة أو ملف PDF لفاتورة الطلب
-  orderInvoicePdf?: string; // رابط أو Data URL لملف PDF لفاتورة الطلب
-  orderInvoiceFileType?: 'image' | 'pdf'; // نوع ملف فاتورة الطلب
-  orderInvoiceFileName?: string; // اسم ملف فاتورة الطلب
-  orderInvoiceFileSize?: number; // حجم ملف فاتورة الطلب بالبايت
-  orderInvoiceUploadedAt?: string; // تاريخ ووقت رفع فاتورة الطلب
-  orderInvoiceNotes?: string; // ملاحظات حول فاتورة الطلب
-
-  // تفاصيل فاتورة وإثبات التسليم (Proof of Delivery - عند التوصيل النهائي)
-  deliveryInvoiceId?: string;
-  deliveryInvoice?: DeliveryInvoice;
-  deliveryInvoiceImage?: string; // صورة أو ملف فاتورة تسليم الطلب المرفوعة كإثبات تسليم رسمي
-  proofOfDeliveryImage?: string; // مرادف لصورة إثبات التسليم
-  deliveryInvoicePdf?: string; // رابط أو Data URL لملف PDF لفاتورة التسليم
-  deliveryInvoiceFileType?: 'image' | 'pdf'; // نوع ملف فاتورة التسليم
-  deliveryInvoiceFileName?: string; // اسم ملف فاتورة التسليم
-  deliveryInvoiceFileSize?: number; // حجم الملف بالبايت
-  deliveryProofNotes?: string; // ملاحظات توثيق التسليم
   deliveredAt?: string;
   deliveredBy?: string;
   deliveryDate?: string;
@@ -312,8 +283,6 @@ export type EventType =
   | 'creation' 
   | 'note' 
   | 'delivery' 
-  | 'delivery_invoice_created'
-  | 'order_invoice_uploaded'
   | 'status_update'
   | 'paused'
   | 'resumed'
@@ -535,69 +504,10 @@ export interface DeliveryAgent {
   notes?: string;
 }
 
-export interface DeliveryInvoice {
-  id: string;
-  deliveryInvoiceId: string;
-  customerId: string;
-  orderId: string;
-  shipmentId: string;
-  trackingNumber: string;
-  invoiceNumber: string;
-
-  // بيانات العميل
-  customerName: string;
-  customerPhone: string;
-  customerAddress: string;
-
-  // بيانات المندوب
-  agentId: string;
-  agentName: string;
-  agentPhone: string;
-  agentSignature?: string; // Data URL Base64
-
-  // بيانات المستلم
-  recipientName: string;
-  recipientPhone: string;
-  recipientSignature?: string; // Data URL Base64
-  signatureImage?: string; // التوقيع المباشر
-
-  // بيانات الطلب
-  orderDate: string;
-  orderLocation: string;
-  deliveryLocation?: string;
-  itemsCount: number;
-  packagesCount?: number;
-
-  // المبالغ وطريقة الدفع
-  totalAmount: number;
-  paidAmount: number;
-  remainingAmount: number;
-  deliveryFee: number;
-  paymentMethod: PaymentMethod;
-  paymentReference?: string;
-  paymentStatus: PaymentStatus;
-
-  // بيانات التسليم والإثبات
-  deliveryDate: string;
-  deliveryStatus: DeliveryStatus;
-  proofUrl?: string; // Data URL أو رابط صورة أو ملف إثبات التسليم
-  proofPhoto?: string; // صورة فاتورة تسليم الطلب المعتمدة
-  proofPdf?: string; // ملف PDF لفاتورة تسليم الطلب
-  proofFileType?: 'image' | 'pdf'; // نوع الملف
-  proofFileName?: string; // اسم الملف
-  proofFileSize?: number; // حجم الملف بالبايت
-  proofUploadedAt?: string;
-
-  notes?: string;
-  createdAt: string;
-  createdBy: string;
-  updatedAt?: string;
-}
-
 export interface AuditLog {
   id: string;
   action: string;
-  targetType: 'shipment' | 'invoice' | 'customer' | 'settings';
+  targetType: 'shipment' | 'customer' | 'settings';
   targetId: string;
   performedBy: string;
   details: string;
@@ -660,7 +570,6 @@ export interface TrackingVerificationResult {
   shipment?: Shipment;
   matchedCustomer?: ShipmentCustomer;
   matchedOrder?: ShipmentOrder;
-  deliveryInvoice?: DeliveryInvoice;
   events?: ShipmentEvent[];
   notifications?: ShipmentNotification[];
   error?: string;

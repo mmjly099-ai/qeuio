@@ -1,5 +1,11 @@
 import { eq } from 'drizzle-orm';
-import { db, isCloudSqlConfigured } from './index.ts';
+import {
+  db,
+  isCloudSqlConfigured,
+  isTransientPgConnectionError,
+  formatSafePgError,
+  withPgRetry,
+} from './index.ts';
 import {
   users,
   shipments,
@@ -59,25 +65,28 @@ const APP_STATE_KEYS = [
 export async function getOrCreateUser(uid: string, email: string) {
   if (!isCloudSqlConfigured()) return null;
   try {
-    const result = await db
-      .insert(users)
-      .values({
-        uid,
-        email,
-        role: email.toLowerCase() === 'mmjly099@gmail.com' ? 'admin' : 'viewer',
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: {
+    const result = await withPgRetry(() =>
+      db
+        .insert(users)
+        .values({
+          uid,
           email,
+          role: email.toLowerCase() === 'mmjly099@gmail.com' ? 'admin' : 'viewer',
           updatedAt: new Date(),
-        },
-      })
-      .returning();
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            email,
+            updatedAt: new Date(),
+          },
+        })
+        .returning()
+    );
     return result[0] ?? null;
   } catch (error) {
-    console.error('Database query failed (getOrCreateUser):', error);
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log('Database query failed (getOrCreateUser):', formatSafePgError(error));
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
@@ -85,12 +94,14 @@ export async function getOrCreateUser(uid: string, email: string) {
 export async function loadSnapshotFromPg(): Promise<PersistedStoreSnapshot | null> {
   if (!isCloudSqlConfigured()) return null;
   try {
-    const [shipRows, eventRows, custRows, stateRows] = await Promise.all([
-      db.select().from(shipments),
-      db.select().from(shipmentEvents),
-      db.select().from(customers),
-      db.select().from(appState),
-    ]);
+    const [shipRows, eventRows, custRows, stateRows] = await withPgRetry(() =>
+      Promise.all([
+        db.select().from(shipments),
+        db.select().from(shipmentEvents),
+        db.select().from(customers),
+        db.select().from(appState),
+      ])
+    );
 
     const eventsMap: Record<string, ShipmentEvent[]> = {};
     for (const row of eventRows) {
@@ -111,7 +122,8 @@ export async function loadSnapshotFromPg(): Promise<PersistedStoreSnapshot | nul
       stateEntries,
     };
   } catch (error) {
-    console.error('Database query failed (loadSnapshotFromPg):', error);
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log('Database query failed (loadSnapshotFromPg):', formatSafePgError(error));
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
@@ -142,52 +154,57 @@ export async function upsertShipmentInPg(
       updatedAt: String(shipment.updatedAt || nowIso),
     };
 
-    await db
-      .insert(shipments)
-      .values(row)
-      .onConflictDoUpdate({
-        target: shipments.id,
-        set: {
-          trackingNumber: row.trackingNumber,
-          trackingNumberClean: row.trackingNumberClean,
-          customerId: row.customerId,
-          customerName: row.customerName,
-          phone: row.phone,
-          phoneClean: row.phoneClean,
-          status: row.status,
-          currentStageNumber: row.currentStageNumber,
-          currentStage: row.currentStage,
-          origin: row.origin,
-          destination: row.destination,
-          syncVersion: row.syncVersion,
-          payload: row.payload,
-          updatedAt: row.updatedAt,
-        },
-      });
+    await withPgRetry(() =>
+      db
+        .insert(shipments)
+        .values(row)
+        .onConflictDoUpdate({
+          target: shipments.id,
+          set: {
+            trackingNumber: row.trackingNumber,
+            trackingNumberClean: row.trackingNumberClean,
+            customerId: row.customerId,
+            customerName: row.customerName,
+            phone: row.phone,
+            phoneClean: row.phoneClean,
+            status: row.status,
+            currentStageNumber: row.currentStageNumber,
+            currentStage: row.currentStage,
+            origin: row.origin,
+            destination: row.destination,
+            syncVersion: row.syncVersion,
+            payload: row.payload,
+            updatedAt: row.updatedAt,
+          },
+        })
+    );
 
     if (Array.isArray(eventsList) && eventsList.length > 0) {
       for (const evt of eventsList) {
         if (!evt?.id) continue;
         const evtTime = String((evt as any).timestamp || (evt as any).eventTime || (evt as any).createdAt || nowIso);
-        await db
-          .insert(shipmentEvents)
-          .values({
-            id: String(evt.id),
-            shipmentId: row.id,
-            payload: evt as Record<string, any>,
-            createdAt: evtTime,
-          })
-          .onConflictDoUpdate({
-            target: shipmentEvents.id,
-            set: {
+        await withPgRetry(() =>
+          db
+            .insert(shipmentEvents)
+            .values({
+              id: String(evt.id),
+              shipmentId: row.id,
               payload: evt as Record<string, any>,
               createdAt: evtTime,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: shipmentEvents.id,
+              set: {
+                payload: evt as Record<string, any>,
+                createdAt: evtTime,
+              },
+            })
+        );
       }
     }
   } catch (error) {
-    console.error('Database query failed (upsertShipmentInPg):', error);
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log(`Database query failed (upsertShipmentInPg, id=${shipment.id}):`, formatSafePgError(error));
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
@@ -195,9 +212,10 @@ export async function upsertShipmentInPg(
 export async function deleteShipmentInPg(shipmentId: string): Promise<void> {
   if (!isCloudSqlConfigured() || !shipmentId) return;
   try {
-    await db.delete(shipments).where(eq(shipments.id, shipmentId));
+    await withPgRetry(() => db.delete(shipments).where(eq(shipments.id, shipmentId)));
   } catch (error) {
-    console.error('Database query failed (deleteShipmentInPg):', error);
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log(`Database query failed (deleteShipmentInPg, id=${shipmentId}):`, formatSafePgError(error));
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
@@ -231,7 +249,7 @@ export async function syncFullStateToPg(data: Record<string, any>): Promise<{
       : [];
     for (const delId of deletedIds) {
       if (delId && !validShipIds.has(delId)) {
-        await db.delete(shipments).where(eq(shipments.id, delId));
+        await withPgRetry(() => db.delete(shipments).where(eq(shipments.id, delId)));
       }
     }
 
@@ -242,21 +260,23 @@ export async function syncFullStateToPg(data: Record<string, any>): Promise<{
       for (const evt of evtList) {
         if (!evt?.id) continue;
         const evtTime = String((evt as any).timestamp || (evt as any).eventTime || (evt as any).createdAt || nowIso);
-        await db
-          .insert(shipmentEvents)
-          .values({
-            id: String(evt.id),
-            shipmentId: shipId,
-            payload: evt as Record<string, any>,
-            createdAt: evtTime,
-          })
-          .onConflictDoUpdate({
-            target: shipmentEvents.id,
-            set: {
+        await withPgRetry(() =>
+          db
+            .insert(shipmentEvents)
+            .values({
+              id: String(evt.id),
+              shipmentId: shipId,
               payload: evt as Record<string, any>,
               createdAt: evtTime,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: shipmentEvents.id,
+              set: {
+                payload: evt as Record<string, any>,
+                createdAt: evtTime,
+              },
+            })
+        );
         eventsCount++;
       }
     }
@@ -273,39 +293,43 @@ export async function syncFullStateToPg(data: Record<string, any>): Promise<{
         payload: c as Record<string, any>,
         updatedAt: String(c.updatedAt || c.createdAt || nowIso),
       };
-      await db
-        .insert(customers)
-        .values(cRow)
-        .onConflictDoUpdate({
-          target: customers.id,
-          set: {
-            name: cRow.name,
-            phone: cRow.phone,
-            phoneClean: cRow.phoneClean,
-            payload: cRow.payload,
-            updatedAt: cRow.updatedAt,
-          },
-        });
+      await withPgRetry(() =>
+        db
+          .insert(customers)
+          .values(cRow)
+          .onConflictDoUpdate({
+            target: customers.id,
+            set: {
+              name: cRow.name,
+              phone: cRow.phone,
+              phoneClean: cRow.phoneClean,
+              payload: cRow.payload,
+              updatedAt: cRow.updatedAt,
+            },
+          })
+      );
       customersCount++;
     }
 
     // Upsert app_state slices
     for (const key of APP_STATE_KEYS) {
       if (data[key] === undefined) continue;
-      await db
-        .insert(appState)
-        .values({
-          key,
-          value: data[key],
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: appState.key,
-          set: {
+      await withPgRetry(() =>
+        db
+          .insert(appState)
+          .values({
+            key,
             value: data[key],
             updatedAt: new Date(),
-          },
-        });
+          })
+          .onConflictDoUpdate({
+            target: appState.key,
+            set: {
+              value: data[key],
+              updatedAt: new Date(),
+            },
+          })
+      );
     }
 
     return {
@@ -314,7 +338,8 @@ export async function syncFullStateToPg(data: Record<string, any>): Promise<{
       eventsCount,
     };
   } catch (error) {
-    console.error('Database query failed (syncFullStateToPg):', error);
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log('Database query failed (syncFullStateToPg):', formatSafePgError(error));
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }

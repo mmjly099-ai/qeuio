@@ -113,13 +113,6 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
   );
   const [notes, setNotes] = useState(customer.notes || '');
 
-  // Invoice state
-  const [invoiceFile, setInvoiceFile] = useState<string | null>(customer.orderInvoicePdf || customer.orderInvoiceUrl || null);
-  const [invoiceFileName, setInvoiceFileName] = useState(customer.orderInvoiceFileName || '');
-  const [invoiceFileSize, setInvoiceFileSize] = useState(customer.orderInvoiceFileSize || 0);
-  const [invoiceFileType, setInvoiceFileType] = useState<'image' | 'pdf'>(customer.orderInvoiceFileType || 'pdf');
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
   const previewStages = useMemo(() => {
     const previewStatus: ShipmentStatus = isDelivered
       ? 'completed'
@@ -145,24 +138,6 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
       .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
       .replace(/[^\d+]/g, '');
     setPhone(normalized);
-  };
-
-  const handleInvoiceFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    setInvoiceFileType(isPdf ? 'pdf' : 'image');
-    setInvoiceFileName(file.name);
-    setInvoiceFileSize(file.size);
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      if (typeof ev.target?.result === 'string') {
-        setInvoiceFile(ev.target.result);
-      }
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -217,8 +192,6 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
       effectiveDelivered
     );
 
-    const isPdf = invoiceFileType === 'pdf' || (invoiceFile?.startsWith('data:application/pdf') ?? false);
-
     const updatedCustomer: ShipmentCustomer = {
       ...customer,
       name: effectiveName,
@@ -247,13 +220,6 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
       isStageCustomized: shouldLockStage,
       excludeFromAutoSync: shouldLockStage,
       excludeReason: excludeReasonText,
-      orderInvoiceUrl: invoiceFile || undefined,
-      orderInvoicePdf: isPdf ? (invoiceFile || undefined) : undefined,
-      orderInvoiceFileType: invoiceFile ? (isPdf ? 'pdf' : 'image') : undefined,
-      orderInvoiceFileName: invoiceFile ? (invoiceFileName || `فاتورة-${effectiveName}`) : undefined,
-      orderInvoiceFileSize: invoiceFile ? invoiceFileSize : undefined,
-      orderInvoiceUploadedAt: invoiceFile ? (customer.orderInvoiceUploadedAt || now) : undefined,
-      orderInvoiceNotes: invoiceFile ? customer.orderInvoiceNotes : undefined,
       updatedAt: now,
     };
 
@@ -687,60 +653,19 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
             )}
           </div>
 
-          {/* 6. Notes & Invoice Attachment */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-[#1A3668] mb-1 flex items-center gap-1">
-                <FileText className="w-3.5 h-3.5 text-[#C5A059]" />
-                <span>ملاحظات العميل</span>
-              </label>
-              <textarea
-                rows={2}
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="أي ملاحظات خاصة بالتوصيل أو الحساب..."
-                className="w-full p-2.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-2 focus:ring-[#C5A059] outline-none resize-none"
-              />
-            </div>
-
-            <div className="p-3 rounded-2xl bg-white border border-[#C5A059]/40 flex flex-col justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FileText className="w-4 h-4 text-[#C5A059] shrink-0" />
-                <span className="text-xs font-bold text-[#1A3668] truncate">
-                  {invoiceFile ? `فاتورة الشراء: ${invoiceFileName || 'مرفقة ✓'}` : 'فاتورة الشراء (اختياري)'}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 justify-end">
-                <input
-                  type="file"
-                  ref={fileInputRef}
-                  accept="image/*,application/pdf"
-                  className="hidden"
-                  onChange={handleInvoiceFileChange}
-                />
-                {invoiceFile && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInvoiceFile(null);
-                      setInvoiceFileName('');
-                      setInvoiceFileSize(0);
-                    }}
-                    className="px-2.5 py-1 rounded-lg border border-red-200 text-red-600 bg-red-50 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
-                  >
-                    حذف الفاتورة
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-3 py-1 rounded-lg bg-[#C5A059] text-[#1A3668] text-xs font-bold flex items-center gap-1 hover:bg-[#b5914a] cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{invoiceFile ? 'استبدال الفاتورة' : 'إرفاق فاتورة'}</span>
-                </button>
-              </div>
-            </div>
+          {/* 6. Notes */}
+          <div>
+            <label className="block text-xs font-bold text-[#1A3668] mb-1 flex items-center gap-1">
+              <FileText className="w-3.5 h-3.5 text-[#C5A059]" />
+              <span>ملاحظات العميل</span>
+            </label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="أي ملاحظات خاصة بالتوصيل أو الحساب..."
+              className="w-full p-2.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-2 focus:ring-[#C5A059] outline-none resize-none"
+            />
           </div>
 
           {/* Action Buttons */}

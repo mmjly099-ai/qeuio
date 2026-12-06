@@ -28,7 +28,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       setIsCloudLoading(true);
       setError(null);
       const user = await TrackingAPI.signInCloudAdminWithGoogle();
-      TrackingAPI.pushAllDataToCloud().catch(() => {});
       onLoginSuccess(user);
     } catch (err: any) {
       setError(err?.message || 'تعذر تسجيل الدخول عبر Google للمزامنة السحابية.');
@@ -57,19 +56,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
       onLoginSuccess(user);
     } catch (err: any) {
       setError(err.message || 'فشل تسجيل الدخول. تأكد من صحة البيانات.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleQuickOwnerLogin = async () => {
-    try {
-      setIsLoading(true);
-      setError(null);
-      const user = await TrackingAPI.loginAdmin('mmjly099@gmail.com', 'masnaamasnaa');
-      onLoginSuccess(user);
-    } catch (err: any) {
-      setError(err.message || 'فشل تسجيل الدخول السريع للمالك.');
     } finally {
       setIsLoading(false);
     }
@@ -204,22 +190,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 </>
               )}
             </button>
-
-            {/* Quick One-Tap Owner Verification Button */}
-            <div className="pt-2 border-t border-slate-200 dark:border-white/10 text-center">
-              <button
-                type="button"
-                onClick={handleQuickOwnerLogin}
-                disabled={isLoading || isCloudLoading}
-                className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-[#C5A059]/20 to-[#E6C275]/20 hover:from-[#C5A059]/30 hover:to-[#E6C275]/30 text-[#1A3668] dark:text-[#E6C275] border border-[#C5A059]/60 text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
-              >
-                <ShieldCheck className="w-4 h-4 text-[#C5A059]" />
-                <span>دخول مباشر مصرح لإدارة النظام</span>
-              </button>
-              <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1.5">
-                مخصص لإدارة العمليات المعتمدة فقط
-              </p>
-            </div>
           </form>
         </motion.div>
       </div>

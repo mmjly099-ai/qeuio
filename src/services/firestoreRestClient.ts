@@ -1,5 +1,6 @@
 import type { Auth } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { parseRetryAfterMs } from '../utils/retryBackoff';
 
 const PROJECT_ID = String(firebaseConfig.projectId || '');
 const DATABASE_ID = String(firebaseConfig.firestoreDatabaseId || '(default)');
@@ -34,8 +35,13 @@ export function resetRestTransportPreference(): void {
 
 const QUOTA_STORAGE_KEY = 'darp_firestore_quota_until_v1';
 
-export function markQuotaExceeded(): void {
-  quotaExceededUntil = Date.now() + QUOTA_EXCEEDED_COOLDOWN_MS;
+export function markQuotaExceeded(retryAfterHeader?: string | number | null): void {
+  const parsedMs = parseRetryAfterMs(retryAfterHeader);
+  const cooldownMs =
+    parsedMs !== null && parsedMs > 0
+      ? Math.min(30 * 60 * 1000, Math.max(60 * 1000, parsedMs))
+      : QUOTA_EXCEEDED_COOLDOWN_MS;
+  quotaExceededUntil = Date.now() + cooldownMs;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(QUOTA_STORAGE_KEY, String(quotaExceededUntil));

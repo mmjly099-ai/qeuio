@@ -8,7 +8,6 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_STAGE_CONFIG,
   DEFAULT_DELIVERY_AGENTS,
-  INITIAL_DEMO_INVOICES,
   INITIAL_DEMO_POINTS_LEDGER,
   INITIAL_DEMO_REDEMPTIONS,
   INITIAL_DEMO_REFERRALS,
@@ -30,6 +29,14 @@ import {
   computeConsolidatedSyncStatus,
 } from '../src/utils/stageEngine';
 import {
+  stripInvoiceFieldsFromShipment,
+  stripInvoiceFieldsFromShipments,
+} from '../src/utils/invoiceSanitizer';
+import {
+  compareCustomerShipmentPriority,
+  deduplicateCustomerShipmentsByTracking,
+} from '../src/services/customerShipmentsCache';
+import {
   Shipment,
   ShipmentStatus,
   ShipmentEvent,
@@ -39,7 +46,6 @@ import {
   ShipmentOrder,
   ConsolidatedShipmentMetrics,
   Customer,
-  DeliveryInvoice,
   DeliveryAgent,
   AuditLog,
   PointsLedgerEntry,
@@ -61,7 +67,6 @@ interface DatabaseSchema {
   events: Record<string, ShipmentEvent[]>;
   notifications: ShipmentNotification[];
   settings: StoreSettings;
-  invoices: DeliveryInvoice[];
   agents: DeliveryAgent[];
   customers: Customer[];
   auditLogs: AuditLog[];
@@ -206,7 +211,6 @@ export class ServerDatabase {
           const st = snap.stateEntries;
           if (st.settings) this.data.settings = { ...this.data.settings, ...st.settings };
           if (Array.isArray(st.notifications)) this.data.notifications = st.notifications;
-          if (Array.isArray(st.invoices)) this.data.invoices = st.invoices;
           if (Array.isArray(st.agents)) this.data.agents = st.agents;
           if (Array.isArray(st.auditLogs)) this.data.auditLogs = st.auditLogs;
           if (Array.isArray(st.pointsLedger)) this.data.pointsLedger = st.pointsLedger;
@@ -240,7 +244,12 @@ export class ServerDatabase {
         await syncFullStateToPg(cloned);
       })
       .catch((err) => {
-        console.error('Cloud SQL write-through sync failed:', err);
+        const msg =
+          err?.cause?.cause?.message ||
+          err?.cause?.message ||
+          err?.message ||
+          'transient error';
+        console.warn('Cloud SQL backup write-through sync deferred:', String(msg).slice(0, 180));
       });
   }
 
@@ -353,9 +362,6 @@ export class ServerDatabase {
               eventMap[e.shipmentId].push(e);
             });
             parsed.events = eventMap;
-          }
-          if (!Array.isArray(parsed.invoices)) {
-            parsed.invoices = INITIAL_DEMO_INVOICES;
           }
           if (!Array.isArray(parsed.agents)) {
             parsed.agents = DEFAULT_DELIVERY_AGENTS;
@@ -483,7 +489,6 @@ export class ServerDatabase {
       events: initialEvents,
       notifications: INITIAL_DEMO_NOTIFICATIONS,
       settings: DEFAULT_SETTINGS,
-      invoices: INITIAL_DEMO_INVOICES,
       agents: DEFAULT_DELIVERY_AGENTS,
       customers: this.extractInitialCustomers(INITIAL_DEMO_SHIPMENTS),
       pointsLedger: INITIAL_DEMO_POINTS_LEDGER,
@@ -491,17 +496,7 @@ export class ServerDatabase {
       redemptions: INITIAL_DEMO_REDEMPTIONS,
       referrals: INITIAL_DEMO_REFERRALS,
       loyaltySettings: DEFAULT_LOYALTY_SETTINGS,
-      auditLogs: [
-        {
-          id: 'audit-001',
-          action: 'delivery_invoice_created',
-          targetType: 'invoice',
-          targetId: 'INV-2026-0820-001',
-          performedBy: 'أسامة السعيدي (مندوب)',
-          details: 'تم إنشاء فاتورة تسليم وتسليم الشحنة TS-2026-00152 بنجاح',
-          timestamp: '2026-08-20T17:00:00.000Z',
-        },
-      ],
+      auditLogs: [],
     };
     this.saveData(initial);
     return initial;
@@ -603,12 +598,13 @@ export class ServerDatabase {
 
   public getShipments(): Shipment[] {
     this.autoEvaluateAllShipments();
-    return this.data.shipments;
+    return stripInvoiceFieldsFromShipments(this.data.shipments);
   }
 
   public getShipmentById(id: string): Shipment | undefined {
     this.autoEvaluateAllShipments();
-    return this.data.shipments.find((s) => s.id === id);
+    const found = this.data.shipments.find((s) => s.id === id);
+    return found ? stripInvoiceFieldsFromShipment(found) : undefined;
   }
 
   public syncCustomersFromShipment(s: Shipment, skipSave: boolean = false): void {
@@ -925,14 +921,10 @@ export class ServerDatabase {
         const clientTime = new Date(clientShipment.updatedAt || 0).getTime();
         const serverTime = new Date(existing.updatedAt || 0).getTime();
         if (clientTime >= serverTime) {
-          this.data.shipments[existingIdx] = {
+          this.data.shipments[existingIdx] = stripInvoiceFieldsFromShipment({
             ...existing,
             ...clientShipment,
-            deliveryInvoiceImage: clientShipment.deliveryInvoiceImage || existing.deliveryInvoiceImage,
-            proofOfDeliveryImage: clientShipment.proofOfDeliveryImage || existing.proofOfDeliveryImage,
-            orderInvoiceUrl: clientShipment.orderInvoiceUrl || existing.orderInvoiceUrl,
-            orderInvoicePdf: clientShipment.orderInvoicePdf || existing.orderInvoicePdf,
-          };
+          });
           modified = true;
         }
       }
@@ -1519,7 +1511,6 @@ export class ServerDatabase {
     shipments?: Shipment[];
     matchedCustomer?: ShipmentCustomer;
     matchedOrder?: ShipmentOrder;
-    deliveryInvoice?: DeliveryInvoice;
     events?: ShipmentEvent[];
     notifications?: ShipmentNotification[];
     error?: string;
@@ -1576,10 +1567,13 @@ export class ServerDatabase {
       };
     }
 
+    // Prefer the freshest, highest-version, non-test record when duplicate tracking numbers exist
+    trackingMatches = [...trackingMatches].sort(compareCustomerShipmentPriority);
+
     let matchedShipment: Shipment | undefined;
     let matchedCustomerInfo: ShipmentCustomer | undefined;
 
-    // Match by phone
+    // Match by phone (returns strictly ONE shipment owned by this phone)
     if (cleanPhone) {
       for (const s of trackingMatches) {
         // Check primary customer (respecting isolated primaryOrderOverride if present)
@@ -1674,7 +1668,26 @@ export class ServerDatabase {
     }
 
     // If phone verification is explicitly disabled and no phone was provided, allow fallback
+    // ONLY when the tracking number does not belong to multiple distinct customers.
     if (!matchedShipment && !isPhoneRequired && !cleanPhone) {
+      const distinctPhones = new Set<string>();
+      for (const s of trackingMatches) {
+        const p = cleanPhoneNumber(s.phone);
+        if (p) distinctPhones.add(p);
+        if (Array.isArray(s.additionalCustomers)) {
+          for (const ac of s.additionalCustomers) {
+            const ap = cleanPhoneNumber(ac.phone);
+            if (ap) distinctPhones.add(ap);
+          }
+        }
+      }
+      if (distinctPhones.size > 1) {
+        return {
+          success: false,
+          statusCode: 400,
+          error: 'رقم الشحنة مرتبط بأكثر من عميل. يرجى إدخال رقم هاتفك المسجل لعرض شحنتك الخاصة فقط.',
+        };
+      }
       matchedShipment = trackingMatches[0];
       matchedCustomerInfo = {
         id: matchedShipment.customerId || 'primary',
@@ -1757,21 +1770,12 @@ export class ServerDatabase {
       phone: matchedCustomerInfo.phone,
     });
 
-    // Look up delivery invoice strictly scoped to this customer
-    const invoice = this.data.invoices.find(
-      (inv) =>
-        (inv.shipmentId === matchedShipment!.id || inv.trackingNumber === matchedShipment!.trackingNumber) &&
-        (isPhoneMatching(inv.customerPhone, matchedCustomerInfo!.phone) ||
-          isPhoneMatching(inv.recipientPhone, matchedCustomerInfo!.phone))
-    );
-
     return {
       success: true,
       statusCode: 200,
-      shipment: sanitizedShipment,
+      shipment: stripInvoiceFieldsFromShipment(sanitizedShipment),
       matchedCustomer: { ...matchedCustomerInfo, notes: undefined, packageDetails: undefined },
       matchedOrder: sanitizedShipment.orders?.[0],
-      deliveryInvoice: invoice,
       events,
       notifications: notifs,
     };
@@ -1939,17 +1943,19 @@ export class ServerDatabase {
       sanitizedList.push(sanitizeShipmentForCustomer(s, subMatch || null, matchedOrd || null));
     }
 
+    const dedupedList = deduplicateCustomerShipmentsByTracking(sanitizedList, phone);
+
     return {
       success: true,
       statusCode: 200,
       phone: cleanPh,
-      shipments: sanitizedList,
+      shipments: dedupedList,
       stats: {
-        total: sanitizedList.length,
-        current: sanitizedList.filter((s) => s.status === 'current').length,
-        delayed: sanitizedList.filter((s) => s.status === 'delayed').length,
-        completed: sanitizedList.filter((s) => s.status === 'completed').length,
-        pending: sanitizedList.filter((s) => s.status === 'pending').length,
+        total: dedupedList.length,
+        current: dedupedList.filter((s) => s.status === 'current').length,
+        delayed: dedupedList.filter((s) => s.status === 'delayed').length,
+        completed: dedupedList.filter((s) => s.status === 'completed').length,
+        pending: dedupedList.filter((s) => s.status === 'pending').length,
       },
     };
   }
@@ -2126,375 +2132,6 @@ export class ServerDatabase {
   }
 
   // ==========================================
-  // Delivery Invoices Management
-  // ==========================================
-  public getInvoices(filters?: {
-    customerId?: string;
-    shipmentId?: string;
-    trackingNumber?: string;
-    agentId?: string;
-    paymentStatus?: string;
-    paymentMethod?: string;
-    search?: string;
-  }): DeliveryInvoice[] {
-    let list = this.data.invoices || [];
-
-    if (filters) {
-      if (filters.customerId) {
-        list = list.filter((i) => i.customerId === filters.customerId);
-      }
-      if (filters.shipmentId) {
-        list = list.filter((i) => i.shipmentId === filters.shipmentId);
-      }
-      if (filters.trackingNumber) {
-        list = list.filter((i) => isTrackingMatching(i.trackingNumber, filters.trackingNumber!));
-      }
-      if (filters.agentId) {
-        list = list.filter((i) => i.agentId === filters.agentId);
-      }
-      if (filters.paymentStatus) {
-        list = list.filter((i) => i.paymentStatus === filters.paymentStatus);
-      }
-      if (filters.paymentMethod) {
-        list = list.filter((i) => i.paymentMethod === filters.paymentMethod);
-      }
-      if (filters.search && filters.search.trim()) {
-        const q = filters.search.trim().toLowerCase();
-        const cleanQ = cleanPhoneNumber(q);
-        const cleanTrackQ = cleanTrackingNumber(q);
-        list = list.filter(
-          (i) =>
-            i.invoiceNumber.toLowerCase().includes(q) ||
-            (cleanTrackQ && cleanTrackingNumber(i.trackingNumber).includes(cleanTrackQ)) ||
-            (i.orderId && i.orderId.toLowerCase().includes(q)) ||
-            i.customerName.toLowerCase().includes(q) ||
-            (cleanQ && cleanPhoneNumber(i.customerPhone).includes(cleanQ)) ||
-            i.agentName.toLowerCase().includes(q)
-        );
-      }
-    }
-
-    return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }
-
-  public getInvoiceById(id: string): DeliveryInvoice | undefined {
-    return this.data.invoices.find((i) => i.id === id || i.deliveryInvoiceId === id || i.invoiceNumber === id);
-  }
-
-  public getInvoiceByShipmentId(shipmentId: string, phone?: string): DeliveryInvoice | undefined {
-    if (phone) {
-      return this.data.invoices.find(
-        (i) =>
-          (i.shipmentId === shipmentId || isTrackingMatching(i.trackingNumber, shipmentId)) &&
-          (isPhoneMatching(i.customerPhone, phone) || isPhoneMatching(i.recipientPhone, phone))
-      );
-    }
-    return this.data.invoices.find((i) => i.shipmentId === shipmentId || isTrackingMatching(i.trackingNumber, shipmentId));
-  }
-
-  public getInvoicesByCustomerId(customerId: string): DeliveryInvoice[] {
-    const customer = this.getCustomerById(customerId);
-    return this.data.invoices.filter((i) => {
-      if (i.customerId === customerId) return true;
-      if (customer && isPhoneMatching(i.customerPhone, customer.phone)) return true;
-      return false;
-    });
-  }
-
-  public createDeliveryInvoice(
-    invoiceData: Partial<DeliveryInvoice> & { isCorrection?: boolean; targetCustomerId?: string },
-    user?: { id: string; name: string }
-  ): { success: boolean; invoice?: DeliveryInvoice; shipment?: Shipment; error?: string } {
-    if (!invoiceData.shipmentId && !invoiceData.trackingNumber) {
-      return { success: false, error: 'معرف الشحنة أو رقم التتبع مطلوب لإنشاء الفاتورة' };
-    }
-
-    const shipment = this.data.shipments.find(
-      (s) => s.id === invoiceData.shipmentId || isTrackingMatching(s.trackingNumber, invoiceData.trackingNumber || '')
-    );
-
-    if (!shipment) {
-      return { success: false, error: 'تعذر العثور على الشحنة المحددة' };
-    }
-
-    const customerPhone = invoiceData.customerPhone || shipment.phone;
-    const customerName = invoiceData.customerName || shipment.customerName;
-    const customerAddress = invoiceData.customerAddress || shipment.destination;
-
-    // Check duplicate invoice prevention (unless administrative correction)
-    const existingIdx = this.data.invoices.findIndex(
-      (inv) =>
-        inv.shipmentId === shipment.id &&
-        isPhoneMatching(inv.customerPhone, customerPhone)
-    );
-
-    if (existingIdx >= 0 && !invoiceData.isCorrection) {
-      return {
-        success: false,
-        error: 'توجد فاتورة تسليم مسجلة مسبقاً لهذه الشحنة والعميل. لتعديلها يرجى استخدام التصحيح الإداري.',
-        invoice: this.data.invoices[existingIdx],
-      };
-    }
-
-    // Link or create Customer
-    const customer = this.findOrCreateCustomer(customerName, customerPhone, customerAddress);
-
-    // Calculate amounts safely
-    const totalAmount = Number(invoiceData.totalAmount ?? (shipment.totalAmount || 0));
-    const paidAmount = Number(invoiceData.paidAmount ?? (shipment.paidAmount || 0));
-    const remainingAmount = Math.max(0, totalAmount - paidAmount);
-    const deliveryFee = Number(invoiceData.deliveryFee ?? 1500);
-
-    const paymentStatus: 'paid' | 'partial' | 'unpaid' =
-      remainingAmount === 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
-
-    const nowIso = new Date().toISOString();
-    const invoiceId =
-      invoiceData.id ||
-      invoiceData.deliveryInvoiceId ||
-      `inv-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
-
-    // Generate readable official invoice number: e.g. INV-2026-0904-00125
-    const year = new Date().getFullYear();
-    const invoiceNumber =
-      invoiceData.invoiceNumber ||
-      `INV-${year}-${cleanTrackingNumber(shipment.trackingNumber).slice(-5) || String(Date.now()).slice(-5)}`;
-
-    const deliveryInvoice: DeliveryInvoice = {
-      id: invoiceId,
-      deliveryInvoiceId: invoiceId,
-      customerId: customer.id,
-      orderId: invoiceData.orderId || shipment.orderNumber || `ORD-${cleanTrackingNumber(shipment.trackingNumber).slice(-5)}`,
-      shipmentId: shipment.id,
-      trackingNumber: shipment.trackingNumber,
-      invoiceNumber,
-
-      customerName,
-      customerPhone,
-      customerAddress,
-
-      agentId: invoiceData.agentId || 'agent-01',
-      agentName: invoiceData.agentName || 'أسامة السعيدي (مندوب)',
-      agentPhone: invoiceData.agentPhone || '775210943',
-      agentSignature: invoiceData.agentSignature || undefined,
-
-      recipientName: invoiceData.recipientName || customerName,
-      recipientPhone: invoiceData.recipientPhone || customerPhone,
-      recipientSignature: invoiceData.recipientSignature || undefined,
-
-      orderDate: invoiceData.orderDate || shipment.createdAt?.split('T')[0] || nowIso.split('T')[0],
-      orderLocation: invoiceData.orderLocation || shipment.destination || 'صنعاء، اليمن',
-      itemsCount: Number(invoiceData.itemsCount ?? (shipment.piecesCount || 1)),
-
-      totalAmount,
-      paidAmount,
-      remainingAmount,
-      deliveryFee,
-      paymentMethod: invoiceData.paymentMethod || 'cash',
-      paymentReference: invoiceData.paymentReference || undefined,
-      paymentStatus,
-
-      deliveryDate: invoiceData.deliveryDate || nowIso,
-      deliveryStatus: invoiceData.deliveryStatus || 'delivered',
-      proofUrl: invoiceData.proofUrl || undefined,
-      proofUploadedAt: invoiceData.proofUrl ? nowIso : undefined,
-
-      notes: invoiceData.notes || '',
-      createdAt: nowIso,
-      createdBy: user?.name || invoiceData.agentName || 'مدير نظام Darp',
-      updatedAt: nowIso,
-    };
-
-    if (existingIdx >= 0) {
-      this.data.invoices[existingIdx] = {
-        ...this.data.invoices[existingIdx],
-        ...deliveryInvoice,
-        updatedAt: nowIso,
-      };
-    } else {
-      this.data.invoices.unshift(deliveryInvoice);
-    }
-
-    // Update customer stats
-    customer.lastShipment = shipment.trackingNumber;
-    customer.totalShipments = (customer.totalShipments || 0) + 1;
-    customer.totalAmount = (customer.totalAmount || 0) + totalAmount;
-    customer.totalPaid = (customer.totalPaid || 0) + paidAmount;
-    customer.totalRemaining = (customer.totalRemaining || 0) + remainingAmount;
-    this.saveCustomer(customer);
-
-    // Update Shipment: scope delivery accurately for consolidated sub-customer vs primary/whole shipment
-    const isDelivered = deliveryInvoice.deliveryStatus === 'delivered';
-    if (isDelivered) {
-      const subs = shipment.additionalCustomers || [];
-      const isPrimaryExplicit =
-        invoiceData.targetCustomerId === 'primary' ||
-        (Boolean(shipment.customerId) && invoiceData.targetCustomerId === shipment.customerId);
-      const targetSub = !isPrimaryExplicit
-        ? invoiceData.targetCustomerId
-          ? subs.find((c) => c.id === invoiceData.targetCustomerId)
-          : !isPhoneMatching(shipment.phone, customerPhone)
-          ? subs.find(
-              (c) =>
-                isPhoneMatching(c.phone, customerPhone) ||
-                isPhoneMatching(c.phone, deliveryInvoice.recipientPhone)
-            )
-          : undefined
-        : undefined;
-      const isSubCustomerOnly = Boolean(targetSub && subs.length > 0);
-
-      if (isSubCustomerOnly && targetSub) {
-        const updatedSubs = subs.map((c) => {
-          if (c.id !== targetSub.id) return c;
-          return {
-            ...c,
-            isDelivered: true,
-            status: 'completed' as ShipmentStatus,
-            currentStageNumber: 8,
-            currentStage: 'تم التسليم بنجاح',
-            deliveryInvoiceId: deliveryInvoice.id,
-            deliveryDate: deliveryInvoice.deliveryDate,
-            isStageCustomized: true,
-            excludeFromAutoSync: true,
-            excludeReason: 'تم التسليم وإصدار فاتورة التسليم',
-            stages: buildCustomerStagesFromStageNumber(
-              shipment.stages,
-              8,
-              'completed',
-              c.stages,
-              deliveryInvoice.deliveryDate,
-              shipment.origin,
-              c.orderLocation || c.deliveryAddress || shipment.destination,
-              true
-            ),
-            updatedAt: nowIso,
-          };
-        });
-
-        this.updateShipment(shipment.id, { additionalCustomers: updatedSubs });
-      } else {
-        const deliveredLocation =
-          shipment.orderLocation || shipment.destination || shipment.currentLocation;
-        const rebuiltStages = buildCustomerStagesFromStageNumber(
-          shipment.stages,
-          8,
-          'completed',
-          shipment.stages,
-          deliveryInvoice.deliveryDate,
-          shipment.origin,
-          deliveredLocation,
-          true
-        );
-        const updatedSubs =
-          subs.length > 0
-            ? subs.map((ac) => {
-                if (shouldSmartExcludeCustomer(ac).exclude) {
-                  return ac;
-                }
-                return {
-                  ...ac,
-                  isDelivered: true,
-                  status: 'completed' as ShipmentStatus,
-                  currentStageNumber: 8,
-                  currentStage: 'تم التسليم بنجاح',
-                  deliveryInvoiceId: ac.deliveryInvoiceId || deliveryInvoice.id,
-                  deliveryDate: ac.deliveryDate || deliveryInvoice.deliveryDate,
-                  stages: buildCustomerStagesFromStageNumber(
-                    rebuiltStages,
-                    8,
-                    'completed',
-                    ac.stages,
-                    deliveryInvoice.deliveryDate,
-                    shipment.origin,
-                    ac.orderLocation || ac.deliveryAddress || shipment.destination,
-                    true
-                  ),
-                  updatedAt: nowIso,
-                };
-              })
-            : undefined;
-
-        this.updateShipment(shipment.id, {
-          status: 'completed',
-          currentStageNumber: 8,
-          currentStage: 'تم التسليم بنجاح',
-          currentLocation: deliveredLocation,
-          deliveryInvoiceId: deliveryInvoice.id,
-          deliveredAt: deliveryInvoice.deliveryDate,
-          deliveryDate: deliveryInvoice.deliveryDate,
-          ...(deliveryInvoice.proofUrl
-            ? {
-                deliveryInvoiceImage: deliveryInvoice.proofUrl,
-                proofOfDeliveryImage: deliveryInvoice.proofUrl,
-              }
-            : {}),
-          totalAmount,
-          paidAmount,
-          remainingAmount,
-          stages: rebuiltStages,
-          ...(updatedSubs ? { additionalCustomers: updatedSubs } : {}),
-        });
-
-        this.addEvent(shipment.id, {
-          id: `evt-del-${Date.now()}`,
-          shipmentId: shipment.id,
-          type: 'delivery',
-          title: 'تم تسليم الطلب',
-          description: `تم تسليم الطلب بنجاح بواسطة المندوب ${deliveryInvoice.agentName}.`,
-          stage: 'المرحلة 8: التوصيل إلى العميل',
-          createdAt: nowIso,
-          createdBy: user?.name || deliveryInvoice.agentName,
-        });
-
-        const notifKey = `${shipment.id}_delivery_completed`;
-        const existingNotif = this.data.notifications.find((n) => n.notificationKey === notifKey);
-        if (!existingNotif && !shipment.silentNotifications) {
-          this.addNotification({
-            id: `notif-del-${Date.now()}`,
-            shipmentId: shipment.id,
-            trackingNumber: shipment.trackingNumber,
-            title: '🎉 تم تسليم طلبك',
-            message: 'تم تسليم طلبك بنجاح. شكرًا لاختيارك Darp ❤️',
-            type: 'delivery',
-            createdAt: nowIso,
-            isRead: false,
-            notificationKey: notifKey,
-          });
-        }
-      }
-    }
-
-    // Add ShipmentEvent: delivery_invoice_created
-    this.addEvent(shipment.id, {
-      id: `evt-inv-${Date.now()}`,
-      shipmentId: shipment.id,
-      type: 'delivery_invoice_created',
-      title: 'تم إنشاء فاتورة تسليم',
-      description: `تم إصدار فاتورة تسليم الطلب رقم (${deliveryInvoice.invoiceNumber}) بمبلغ إجمالي ${totalAmount.toLocaleString()} ريال، المدفوع ${paidAmount.toLocaleString()} ريال، المتبقي ${remainingAmount.toLocaleString()} ريال.`,
-      stage: 'المرحلة 8: التوصيل إلى العميل',
-      createdAt: nowIso,
-      createdBy: user?.name || deliveryInvoice.agentName,
-    });
-
-    // Add Audit Log
-    this.addAuditLog(
-      invoiceData.isCorrection ? 'delivery_invoice_corrected' : 'delivery_invoice_created',
-      'invoice',
-      deliveryInvoice.id,
-      user?.name || deliveryInvoice.agentName,
-      `إصدار فاتورة تسليم برقم ${deliveryInvoice.invoiceNumber} للشحنة ${shipment.trackingNumber} - العميل: ${customerName} (${customerPhone}) - المتبقي: ${remainingAmount} ريال`
-    );
-
-    this.saveData();
-
-    return {
-      success: true,
-      invoice: deliveryInvoice,
-      shipment: this.getShipmentById(shipment.id) || shipment,
-    };
-  }
-
-  // ==========================================
   // Agents Management
   // ==========================================
   public getAgents(): DeliveryAgent[] {
@@ -2514,394 +2151,6 @@ export class ServerDatabase {
   }
 
   // ==========================================
-  // Delivery Invoice Image & Proof Upload
-  // ==========================================
-  public uploadDeliveryInvoiceImage(
-    shipmentId: string,
-    imageDataUrl: string,
-    deliveryData?: {
-      deliveryDate?: string;
-      recipientName?: string;
-      recipientPhone?: string;
-      notes?: string;
-      markAsDelivered?: boolean;
-      targetCustomerId?: string;
-      fileType?: 'image' | 'pdf';
-      fileName?: string;
-      fileSize?: number;
-    },
-    user?: { id: string; name: string }
-  ): { success: boolean; shipment?: Shipment; invoice?: DeliveryInvoice; error?: string } {
-    const shipment = this.data.shipments.find((s) => s.id === shipmentId || isTrackingMatching(s.trackingNumber, shipmentId));
-    if (!shipment) {
-      return { success: false, error: 'الشحنة غير موجودة' };
-    }
-
-    const nowIso = new Date().toISOString();
-    const deliveryDate = deliveryData?.deliveryDate || nowIso;
-    const recipientName = deliveryData?.recipientName || shipment.customerName;
-    const recipientPhone = deliveryData?.recipientPhone || shipment.phone;
-    const shouldMarkDelivered = deliveryData?.markAsDelivered !== false;
-
-    const subs = shipment.additionalCustomers || [];
-    const isPrimaryExplicit =
-      deliveryData?.targetCustomerId === 'primary' ||
-      (Boolean(shipment.customerId) && deliveryData?.targetCustomerId === shipment.customerId);
-    const targetSub = !isPrimaryExplicit
-      ? deliveryData?.targetCustomerId
-        ? subs.find((c) => c.id === deliveryData.targetCustomerId)
-        : !isPhoneMatching(shipment.phone, recipientPhone)
-        ? subs.find((c) => isPhoneMatching(c.phone, recipientPhone))
-        : undefined
-      : undefined;
-    const isSubCustomerOnly = Boolean(targetSub && subs.length > 0);
-
-    const isPdf =
-      deliveryData?.fileType === 'pdf' ||
-      imageDataUrl.startsWith('data:application/pdf') ||
-      Boolean(deliveryData?.fileName && deliveryData.fileName.toLowerCase().endsWith('.pdf'));
-
-    const fileType: 'image' | 'pdf' = isPdf ? 'pdf' : 'image';
-    const fileName =
-      deliveryData?.fileName || (isPdf ? `فاتورة-تسليم-${shipment.trackingNumber}.pdf` : `صورة-فاتورة-${shipment.trackingNumber}.png`);
-
-    const proofUpdates: Partial<Shipment> = {
-      deliveryInvoiceImage: imageDataUrl,
-      proofOfDeliveryImage: imageDataUrl,
-      ...(isPdf ? { deliveryInvoicePdf: imageDataUrl } : {}),
-      deliveryInvoiceFileType: fileType,
-      deliveryInvoiceFileName: fileName,
-      ...(deliveryData?.fileSize ? { deliveryInvoiceFileSize: deliveryData.fileSize } : {}),
-      ...(deliveryData?.notes ? { deliveryProofNotes: deliveryData.notes } : {}),
-      deliveredBy: user?.name || 'فريق تسليم Darp',
-    };
-
-    if (shouldMarkDelivered) {
-      if (isSubCustomerOnly && targetSub) {
-        proofUpdates.additionalCustomers = subs.map((c) => {
-          if (c.id !== targetSub.id) return c;
-          return {
-            ...c,
-            isDelivered: true,
-            status: 'completed' as ShipmentStatus,
-            currentStageNumber: 8,
-            currentStage: 'تم التسليم بنجاح',
-            deliveryDate,
-            isStageCustomized: true,
-            excludeFromAutoSync: true,
-            excludeReason: 'تم التسليم وإثبات الاستلام',
-            stages: buildCustomerStagesFromStageNumber(
-              shipment.stages,
-              8,
-              'completed',
-              c.stages,
-              deliveryDate,
-              shipment.origin,
-              c.orderLocation || c.deliveryAddress || shipment.destination,
-              true
-            ),
-            updatedAt: nowIso,
-          };
-        });
-      } else {
-        const deliveredLocation =
-          shipment.orderLocation || shipment.destination || shipment.currentLocation;
-        const rebuiltStages = buildCustomerStagesFromStageNumber(
-          shipment.stages,
-          8,
-          'completed',
-          shipment.stages,
-          deliveryDate,
-          shipment.origin,
-          deliveredLocation,
-          true
-        );
-        proofUpdates.status = 'completed';
-        proofUpdates.currentStageNumber = 8;
-        proofUpdates.currentStage = 'تم التسليم بنجاح';
-        proofUpdates.currentLocation = deliveredLocation;
-        proofUpdates.deliveredAt = deliveryDate;
-        proofUpdates.deliveryDate = deliveryDate;
-        proofUpdates.stages = rebuiltStages;
-        if (subs.length > 0) {
-          proofUpdates.additionalCustomers = subs.map((sub) => {
-            if (shouldSmartExcludeCustomer(sub).exclude) {
-              return sub;
-            }
-            return {
-              ...sub,
-              isDelivered: true,
-              status: 'completed' as ShipmentStatus,
-              currentStageNumber: 8,
-              currentStage: 'تم التسليم بنجاح',
-              deliveryDate: sub.deliveryDate || deliveryDate,
-              stages: buildCustomerStagesFromStageNumber(
-                rebuiltStages,
-                8,
-                'completed',
-                sub.stages,
-                deliveryDate,
-                shipment.origin,
-                sub.orderLocation || sub.deliveryAddress || shipment.destination,
-                true
-              ),
-              updatedAt: nowIso,
-            };
-          });
-        }
-      }
-    }
-
-    // Find or update DeliveryInvoice scoped to customer if applicable
-    let invoice = this.data.invoices.find(
-      (i) =>
-        (i.shipmentId === shipment.id || isTrackingMatching(i.trackingNumber, shipment.trackingNumber)) &&
-        (!isSubCustomerOnly ||
-          isPhoneMatching(i.customerPhone, targetSub!.phone) ||
-          isPhoneMatching(i.recipientPhone, targetSub!.phone))
-    );
-    if (invoice) {
-      invoice.proofUrl = imageDataUrl;
-      invoice.proofUploadedAt = nowIso;
-      invoice.proofFileType = fileType;
-      invoice.proofFileName = fileName;
-      if (deliveryData?.fileSize) invoice.proofFileSize = deliveryData.fileSize;
-      if (isPdf) {
-        invoice.proofPdf = imageDataUrl;
-      } else {
-        invoice.proofPhoto = imageDataUrl;
-      }
-      if (recipientName) invoice.recipientName = recipientName;
-      if (recipientPhone) invoice.recipientPhone = recipientPhone;
-      invoice.deliveryDate = deliveryDate;
-      if (shouldMarkDelivered) {
-        invoice.deliveryStatus = 'delivered';
-      }
-      if (deliveryData?.notes) {
-        invoice.notes = invoice.notes ? `${invoice.notes} - ${deliveryData.notes}` : deliveryData.notes;
-      }
-      invoice.updatedAt = nowIso;
-      if (!isSubCustomerOnly) {
-        proofUpdates.deliveryInvoiceId = invoice.id;
-      }
-      this.updateShipment(shipment.id, proofUpdates);
-    } else {
-      // Auto-create connected official delivery invoice
-      const invRes = this.createDeliveryInvoice(
-        {
-          shipmentId: shipment.id,
-          trackingNumber: shipment.trackingNumber,
-          customerId: isSubCustomerOnly ? targetSub!.id : shipment.customerId,
-          customerName: isSubCustomerOnly ? targetSub!.name : shipment.customerName,
-          customerPhone: isSubCustomerOnly ? targetSub!.phone : shipment.phone,
-          customerAddress: isSubCustomerOnly
-            ? targetSub!.orderLocation || targetSub!.deliveryAddress || shipment.destination
-            : shipment.destination,
-          recipientName: recipientName || (isSubCustomerOnly ? targetSub!.name : shipment.customerName),
-          recipientPhone: recipientPhone || (isSubCustomerOnly ? targetSub!.phone : shipment.phone),
-          totalAmount: (isSubCustomerOnly ? targetSub!.totalAmount : shipment.totalAmount) || 0,
-          paidAmount: (isSubCustomerOnly ? targetSub!.paidAmount : shipment.paidAmount) || 0,
-          paymentStatus: 'paid',
-          deliveryStatus: shouldMarkDelivered ? 'delivered' : 'partial',
-          deliveryDate,
-          proofUrl: imageDataUrl,
-          proofPdf: isPdf ? imageDataUrl : undefined,
-          proofPhoto: !isPdf ? imageDataUrl : undefined,
-          proofFileType: fileType,
-          proofFileName: fileName,
-          proofFileSize: deliveryData?.fileSize,
-          targetCustomerId: isSubCustomerOnly ? targetSub!.id : deliveryData?.targetCustomerId,
-          notes:
-            deliveryData?.notes ||
-            (isPdf
-              ? 'تم إرفاق ملف PDF لفاتورة تسليم الطلب كإثبات استلام رسمي.'
-              : 'تم إرفاق صورة فاتورة تسليم الطلب كإثبات استلام رسمي.'),
-        },
-        user
-      );
-      if (invRes.success && invRes.invoice) {
-        invoice = invRes.invoice;
-        if (!isSubCustomerOnly) {
-          proofUpdates.deliveryInvoiceId = invoice.id;
-        }
-      }
-      this.updateShipment(shipment.id, proofUpdates);
-    }
-
-    const updatedShipment = this.getShipmentById(shipment.id) || shipment;
-
-    // Record timeline event scoped cleanly so sub-customer proof does not pollute other customers in consolidated shipments
-    this.addEvent(shipment.id, {
-      id: `evt-proof-${Date.now()}`,
-      shipmentId: shipment.id,
-      type: 'delivery',
-      title: isPdf ? '📄 تم رفع ملف PDF لفاتورة تسليم الطلب (إثبات التسليم)' : '📸 تم رفع صورة فاتورة تسليم الطلب (إثبات التسليم)',
-      description: isPdf
-        ? `تم توثيق ورفع ملف PDF رسمي لفاتورة التسليم (${fileName}) وتأكيد استلام الطلب رسمياً.`
-        : 'تم توثيق ورفع صورة فاتورة التسليم الموقعة وتأكيد استلام الطلب رسمياً.',
-      stage: 'المرحلة 8: التوصيل إلى العميل',
-      createdAt: nowIso,
-      createdBy: user?.name || 'مدير نظام Darp',
-      imageUrl: !isPdf ? imageDataUrl : undefined,
-      ...(isSubCustomerOnly && targetSub
-        ? { isPrivateAdmin: true, targetCustomerId: targetSub.id, targetCustomerPhone: targetSub.phone }
-        : {}),
-    });
-
-    // Record audit log
-    this.addAuditLog(
-      isPdf ? 'UPLOAD_DELIVERY_INVOICE_PDF' : 'UPLOAD_DELIVERY_INVOICE_IMAGE',
-      'shipment',
-      shipment.id,
-      user?.name || 'مدير النظام',
-      isPdf
-        ? `تم رفع ملف PDF لفاتورة تسليم الطلب (${fileName}) وتوثيق الاستلام للشحنة ${shipment.trackingNumber}`
-        : `تم رفع صورة فاتورة تسليم الطلب وتوثيق الاستلام للشحنة ${shipment.trackingNumber}`
-    );
-
-    this.saveData();
-    return { success: true, shipment: updatedShipment, invoice };
-  }
-
-  public removeDeliveryInvoiceImage(
-    shipmentId: string,
-    user?: { id: string; name: string }
-  ): { success: boolean; shipment?: Shipment } {
-    const shipment = this.data.shipments.find((s) => s.id === shipmentId || isTrackingMatching(s.trackingNumber, shipmentId));
-    if (!shipment) {
-      return { success: false };
-    }
-    shipment.deliveryInvoiceImage = undefined;
-    shipment.proofOfDeliveryImage = undefined;
-    shipment.updatedAt = new Date().toISOString();
-
-    const invoice = this.data.invoices.find((i) => i.shipmentId === shipment.id);
-    if (invoice) {
-      invoice.proofUrl = undefined;
-      invoice.updatedAt = shipment.updatedAt;
-    }
-
-    this.updateShipment(shipment.id, shipment);
-
-    this.addAuditLog(
-      'REMOVE_DELIVERY_INVOICE_IMAGE',
-      'shipment',
-      shipment.id,
-      user?.name || 'مدير النظام',
-      `تم إزالة صورة فاتورة تسليم الطلب من الشحنة ${shipment.trackingNumber}`
-    );
-
-    this.saveData();
-    return { success: true, shipment };
-  }
-
-  // ==========================================
-  // Order Invoice (Purchase Bill - PDF / Image)
-  // ==========================================
-  public uploadOrderInvoice(
-    shipmentId: string,
-    fileDataUrl: string,
-    metadata?: {
-      fileType?: 'image' | 'pdf';
-      fileName?: string;
-      fileSize?: number;
-      notes?: string;
-    },
-    user?: { id: string; name: string }
-  ): { success: boolean; shipment?: Shipment; error?: string } {
-    const shipment = this.data.shipments.find((s) => s.id === shipmentId);
-    if (!shipment) {
-      return { success: false, error: 'الشحنة غير موجودة' };
-    }
-
-    const nowIso = new Date().toISOString();
-    const isPdf =
-      metadata?.fileType === 'pdf' ||
-      fileDataUrl.startsWith('data:application/pdf') ||
-      Boolean(metadata?.fileName && metadata.fileName.toLowerCase().endsWith('.pdf'));
-
-    const fileType: 'image' | 'pdf' = isPdf ? 'pdf' : 'image';
-    const fileName =
-      metadata?.fileName ||
-      (isPdf
-        ? `فاتورة-الطلب-${shipment.orderNumber || shipment.orderId || shipment.trackingNumber}.pdf`
-        : `صورة-فاتورة-الطلب-${shipment.orderNumber || shipment.orderId || shipment.trackingNumber}.png`);
-
-    shipment.orderInvoiceUrl = fileDataUrl;
-    if (isPdf) {
-      shipment.orderInvoicePdf = fileDataUrl;
-    } else {
-      shipment.orderInvoicePdf = undefined;
-    }
-    shipment.orderInvoiceFileType = fileType;
-    shipment.orderInvoiceFileName = fileName;
-    if (metadata?.fileSize) {
-      shipment.orderInvoiceFileSize = metadata.fileSize;
-    }
-    if (metadata?.notes) {
-      shipment.orderInvoiceNotes = metadata.notes;
-    }
-    shipment.orderInvoiceUploadedAt = nowIso;
-    shipment.updatedAt = nowIso;
-
-    // Add Timeline Event
-    this.addEvent(shipment.id, {
-      id: `evt-order-inv-${Date.now()}`,
-      shipmentId: shipment.id,
-      type: 'order_invoice_uploaded',
-      title: isPdf ? '📄 إرفاق ملف PDF لفاتورة الطلب الأصلية' : '🧾 إرفاق صورة فاتورة الطلب الأصلية',
-      description: isPdf
-        ? `تم إرفاق ملف PDF لفاتورة شراء الطلب الأصلية: ${fileName}`
-        : `تم إرفاق صورة فاتورة شراء الطلب الأصلية: ${fileName}`,
-      stage: shipment.currentStage || 'تجهيز الطلب',
-      createdAt: nowIso,
-      createdBy: user?.name || 'مدير النظام',
-      imageUrl: !isPdf ? fileDataUrl : undefined,
-    });
-
-    this.addAuditLog(
-      'UPLOAD_ORDER_INVOICE',
-      'shipment',
-      shipment.id,
-      user?.name || 'مدير النظام',
-      `تم رفع ${isPdf ? 'ملف PDF' : 'صورة'} فاتورة الطلب للشحنة ${shipment.trackingNumber}`
-    );
-
-    this.saveData();
-    return { success: true, shipment };
-  }
-
-  public removeOrderInvoice(
-    shipmentId: string,
-    user?: { id: string; name: string }
-  ): { success: boolean; shipment?: Shipment; error?: string } {
-    const shipment = this.data.shipments.find((s) => s.id === shipmentId);
-    if (!shipment) {
-      return { success: false, error: 'الشحنة غير موجودة' };
-    }
-
-    shipment.orderInvoiceUrl = undefined;
-    shipment.orderInvoicePdf = undefined;
-    shipment.orderInvoiceFileType = undefined;
-    shipment.orderInvoiceFileName = undefined;
-    shipment.orderInvoiceFileSize = undefined;
-    shipment.orderInvoiceUploadedAt = undefined;
-    shipment.orderInvoiceNotes = undefined;
-    shipment.updatedAt = new Date().toISOString();
-
-    this.addAuditLog(
-      'REMOVE_ORDER_INVOICE',
-      'shipment',
-      shipment.id,
-      user?.name || 'مدير النظام',
-      `تم إزالة فاتورة الطلب من الشحنة ${shipment.trackingNumber}`
-    );
-
-    this.saveData();
-    return { success: true, shipment };
-  }
-
-  // ==========================================
   // Audit Logs Management
   // ==========================================
   public getAuditLogs(): AuditLog[] {
@@ -2910,7 +2159,7 @@ export class ServerDatabase {
 
   public addAuditLog(
     action: string,
-    targetType: 'shipment' | 'invoice' | 'customer' | 'settings',
+    targetType: 'shipment' | 'customer' | 'settings',
     targetId: string,
     performedBy: string,
     details: string

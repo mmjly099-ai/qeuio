@@ -5,7 +5,6 @@ import {
   ShipmentNotification,
   StoreSettings,
   RouteStation,
-  DeliveryInvoice,
   DeliveryAgent,
   PointsLedgerEntry,
   RewardRedemption,
@@ -216,189 +215,6 @@ export const ROUTE_STATIONS_COORDINATES: RouteStation[] = [
   },
 ];
 
-export const SAMPLE_DELIVERY_INVOICE_IMAGE = 'data:image/svg+xml;utf8,' + encodeURIComponent(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1050" width="800" height="1050">
-  <defs>
-    <linearGradient id="headerGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1A3668"/>
-      <stop offset="100%" stop-color="#0f2244"/>
-    </linearGradient>
-    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-opacity="0.12"/>
-    </filter>
-  </defs>
-
-  <!-- Background Paper -->
-  <rect width="800" height="1050" fill="#f8fafc"/>
-  <rect x="25" y="25" width="750" height="1000" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="2" filter="url(#shadow)"/>
-
-  <!-- Header Banner -->
-  <rect x="35" y="35" width="730" height="145" rx="12" fill="url(#headerGrad)"/>
-  
-  <circle cx="95" cy="107" r="38" fill="#ffffff" fill-opacity="0.1"/>
-  <text x="95" y="117" font-family="'Segoe UI', Tajawal, sans-serif" font-size="32" font-weight="900" fill="#C5A059" text-anchor="middle">TS</text>
-  
-  <text x="730" y="85" font-family="'Segoe UI', Tajawal, sans-serif" font-size="26" font-weight="900" fill="#ffffff" text-anchor="end">نظام Darp — درب للشحن</text>
-  <text x="730" y="115" font-family="'Segoe UI', Tajawal, sans-serif" font-size="16" font-weight="bold" fill="#C5A059" text-anchor="end">سند وفاتورة تسليم الطلب الرسمية (إثبات التسليم الفعلي)</text>
-  <text x="730" y="145" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#cbd5e1" text-anchor="end">صنعاء • شارع الستين - عصر • خدمة التوصيل السريع</text>
-
-  <rect x="55" y="150" width="220" height="24" rx="6" fill="#C5A059" fill-opacity="0.2"/>
-  <text x="165" y="166" font-family="monospace" font-size="12" font-weight="bold" fill="#ffffff" text-anchor="middle">INV: INV-2026-0820-001</text>
-
-  <!-- Section 1: Customer & Shipment Info -->
-  <rect x="55" y="205" width="690" height="140" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <rect x="55" y="205" width="690" height="34" rx="10" fill="#1A3668" fill-opacity="0.06"/>
-  <text x="725" y="228" font-family="'Segoe UI', Tajawal, sans-serif" font-size="14" font-weight="900" fill="#1A3668" text-anchor="end">بيانات الشحنة والعميل</text>
-
-  <text x="725" y="265" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">اسم العميل: <tspan font-weight="bold" fill="#1e293b">عميل Darp</tspan></text>
-  <text x="725" y="295" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">رقم الهاتف: <tspan font-weight="bold" font-family="monospace" fill="#1e293b" dir="ltr">771234567</tspan></text>
-  <text x="725" y="325" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">العنوان: <tspan font-weight="bold" fill="#1e293b">صنعاء، مديرية معين، شارع الستين - عصر</tspan></text>
-
-  <text x="75" y="265" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">رقم الشحنة: <tspan font-weight="bold" font-family="monospace" fill="#1A3668">TS-2026-00152</tspan></text>
-  <text x="75" y="295" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">رقم الطلب: <tspan font-weight="bold" font-family="monospace" fill="#1A3668">ORD-10025</tspan></text>
-  <text x="75" y="325" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">تاريخ التسليم: <tspan font-weight="bold" fill="#059669">2026-08-20</tspan></text>
-
-  <!-- Section 2: Items & Financial Table -->
-  <rect x="55" y="365" width="690" height="240" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
-  <rect x="55" y="365" width="690" height="38" rx="10" fill="#1A3668"/>
-  <text x="725" y="390" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="end">البيان والتفاصيل</text>
-  <text x="350" y="390" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">الكمية</text>
-  <text x="95" y="390" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff">الإجمالي (ر.س)</text>
-
-  <text x="725" y="435" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="end">فستان سهرة وتطريز فاخر + ساعة يد</text>
-  <text x="350" y="435" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="middle">2</text>
-  <text x="95" y="435" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b">30,000</text>
-
-  <line x1="55" y1="465" x2="745" y2="465" stroke="#e2e8f0" stroke-width="1"/>
-
-  <text x="725" y="500" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">خدمة الشحن اللوجستي والتوصيل للعنوان</text>
-  <text x="350" y="500" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="middle">1</text>
-  <text x="95" y="500" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#059669">شامل مجاناً</text>
-
-  <line x1="55" y1="530" x2="745" y2="530" stroke="#e2e8f0" stroke-width="1"/>
-
-  <rect x="55" y="530" width="690" height="75" rx="0" fill="#f8fafc"/>
-  <text x="725" y="560" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b" text-anchor="end">إجمالي الفاتورة: 30,000 ر.س</text>
-  <text x="725" y="590" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#059669" text-anchor="end">المدفوع مسبقاً: 20,000 ر.س  |  المتبقي للتحصيل عند الاستلام: 10,000 ر.س (تم استلامها نقداً)</text>
-
-  <!-- Section 3: Delivery Confirmation & Signatures -->
-  <rect x="55" y="630" width="690" height="230" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
-  <rect x="55" y="630" width="690" height="34" rx="10" fill="#059669" fill-opacity="0.1"/>
-  <text x="725" y="653" font-family="'Segoe UI', Tajawal, sans-serif" font-size="14" font-weight="900" fill="#059669" text-anchor="end">✓ إقرار استلام العميل المعتمد (إثبات التسليم الفعلي)</text>
-
-  <text x="725" y="695" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#334155" text-anchor="end">أقر أنا العميل المستلم بأنني قد استلمت الطرد الموضح أعلاه بحالة ممتازة ومطابقة للمواصفات.</text>
-
-  <text x="725" y="745" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#475569" text-anchor="end">توقيع المستلم:</text>
-  <path d="M 520 765 Q 560 740 600 765 T 640 760 T 680 755" fill="none" stroke="#1A3668" stroke-width="3" stroke-linecap="round"/>
-
-  <text x="250" y="745" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#475569" text-anchor="end">ختم وتوقيع مندوب التوصيل:</text>
-  <circle cx="160" cy="780" r="38" fill="none" stroke="#059669" stroke-width="2.5" stroke-dasharray="4 2"/>
-  <text x="160" y="776" font-family="'Segoe UI', Tajawal, sans-serif" font-size="10" font-weight="bold" fill="#059669" text-anchor="middle">Darp</text>
-  <text x="160" y="792" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" font-weight="900" fill="#059669" text-anchor="middle">تم التسليم</text>
-
-  <!-- Footer -->
-  <rect x="55" y="885" width="690" height="75" rx="8" fill="#1A3668" fill-opacity="0.04"/>
-  <text x="400" y="915" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" font-weight="bold" fill="#1A3668" text-anchor="middle">وثيقة تسليم رسمية صادرة إلكترونياً من نظام Darp اللوجستي</text>
-  <text x="400" y="940" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" fill="#64748b" text-anchor="middle">للاستفسارات والدعم: 784960100 • 781930996 | صنعاء، شارع الستين - عصر</text>
-</svg>
-`);
-
-// Sample Original Purchase Order Invoice (فاتورة الطلب الأصلية المعتمدة للشراء)
-export const SAMPLE_ORDER_INVOICE_IMAGE = 'data:image/svg+xml;utf8,' + encodeURIComponent(`
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1050" width="800" height="1050">
-  <defs>
-    <linearGradient id="orderHeaderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1e3a8a"/>
-      <stop offset="100%" stop-color="#1A3668"/>
-    </linearGradient>
-    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="110%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-opacity="0.12"/>
-    </filter>
-  </defs>
-
-  <!-- Background Paper -->
-  <rect width="800" height="1050" fill="#f8fafc"/>
-  <rect x="25" y="25" width="750" height="1000" rx="16" fill="#ffffff" stroke="#93c5fd" stroke-width="2" filter="url(#cardShadow)"/>
-
-  <!-- Top Blue Header -->
-  <rect x="35" y="35" width="730" height="150" rx="12" fill="url(#orderHeaderGrad)"/>
-  
-  <circle cx="95" cy="110" r="38" fill="#ffffff" fill-opacity="0.12"/>
-  <text x="95" y="120" font-family="'Segoe UI', Tajawal, sans-serif" font-size="30" font-weight="900" fill="#fbbf24" text-anchor="middle">TS</text>
-  
-  <text x="730" y="85" font-family="'Segoe UI', Tajawal, sans-serif" font-size="26" font-weight="900" fill="#ffffff" text-anchor="end">Darp — نظام التتبع والشحن</text>
-  <text x="730" y="118" font-family="'Segoe UI', Tajawal, sans-serif" font-size="16" font-weight="bold" fill="#93c5fd" text-anchor="end">فاتورة شراء وحجز الطلب الأصلية (PURCHASE ORDER)</text>
-  <text x="730" y="148" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#e2e8f0" text-anchor="end">وثيقة تأكيد المنتجات المحجوزة والأسعار المعتمدة من المتجر</text>
-
-  <rect x="55" y="152" width="220" height="24" rx="6" fill="#3b82f6" fill-opacity="0.4"/>
-  <text x="165" y="168" font-family="monospace" font-size="12" font-weight="bold" fill="#ffffff" text-anchor="middle">ORDER: ORD-10025</text>
-
-  <!-- Difference Notice Banner -->
-  <rect x="55" y="200" width="690" height="38" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
-  <text x="725" y="224" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" font-weight="bold" fill="#1d4ed8" text-anchor="end">ℹ️ هذه هي فاتورة شراء وحجز المنتجات الأصلية (تختلف عن فاتورة وسند تسليم الطرد للعميل)</text>
-
-  <!-- Order & Buyer Information -->
-  <rect x="55" y="250" width="690" height="135" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
-  <rect x="55" y="250" width="690" height="32" rx="10" fill="#1e3a8a" fill-opacity="0.08"/>
-  <text x="725" y="272" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="900" fill="#1e3a8a" text-anchor="end">بيانات الطلب والمشتري</text>
-
-  <text x="725" y="310" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">اسم العميل: <tspan font-weight="bold" fill="#0f172a">عميل Darp</tspan></text>
-  <text x="725" y="340" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">رقم الهاتف: <tspan font-weight="bold" font-family="monospace" fill="#0f172a">771234567</tspan></text>
-  <text x="725" y="370" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569" text-anchor="end">حساب المتجر: <tspan font-weight="bold" fill="#0f172a">متجر Darp الإلكتروني</tspan></text>
-
-  <text x="75" y="310" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">رقم الطلب: <tspan font-weight="bold" font-family="monospace" fill="#1d4ed8">ORD-10025</tspan></text>
-  <text x="75" y="340" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">رقم التتبع اللوجستي: <tspan font-weight="bold" font-family="monospace" fill="#1d4ed8">TS-2026-00152</tspan></text>
-  <text x="75" y="370" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#475569">تاريخ الطلب: <tspan font-weight="bold" fill="#0f172a">2026-08-05</tspan></text>
-
-  <!-- Items Table -->
-  <rect x="55" y="405" width="690" height="280" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
-  <rect x="55" y="405" width="690" height="38" rx="10" fill="#1e3a8a"/>
-  <text x="725" y="430" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="end">المنتج والوصف</text>
-  <text x="450" y="430" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">الكمية</text>
-  <text x="280" y="430" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">السعر الإفرادي</text>
-  <text x="95" y="430" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#ffffff">الإجمالي (ر.س)</text>
-
-  <!-- Item 1 -->
-  <text x="725" y="475" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b" text-anchor="end">فستان سهرة مخملي فاخر (مطرز يدوي)</text>
-  <text x="725" y="495" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" fill="#64748b" text-anchor="end">المقاس: M • اللون: كحلي ملكي</text>
-  <text x="450" y="485" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="middle">1</text>
-  <text x="280" y="485" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="middle">18,000</text>
-  <text x="95" y="485" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b">18,000</text>
-
-  <line x1="55" y1="515" x2="745" y2="515" stroke="#e2e8f0" stroke-width="1"/>
-
-  <!-- Item 2 -->
-  <text x="725" y="550" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b" text-anchor="end">ساعة يد نسائية كلاسيكية مطلية بالذهب</text>
-  <text x="725" y="570" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" fill="#64748b" text-anchor="end">ماركة معتمدة • ضمان سنة ضد الماء</text>
-  <text x="450" y="560" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="middle">1</text>
-  <text x="280" y="560" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" fill="#1e293b" text-anchor="middle">12,000</text>
-  <text x="95" y="560" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="bold" fill="#1e293b">12,000</text>
-
-  <line x1="55" y1="590" x2="745" y2="590" stroke="#e2e8f0" stroke-width="1"/>
-
-  <!-- Total Bar -->
-  <rect x="55" y="590" width="690" height="95" rx="0" fill="#f8fafc"/>
-  <text x="725" y="625" font-family="'Segoe UI', Tajawal, sans-serif" font-size="14" font-weight="900" fill="#1e293b" text-anchor="end">إجمالي قيمة مشتريات الطلب: 30,000 ر.س</text>
-  <text x="725" y="655" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#059669" text-anchor="end">الدفعة المقدمة (عربون مؤكد): 20,000 ر.س | المتبقي عند استلام الطرد: 10,000 ر.س</text>
-  <text x="725" y="675" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" fill="#64748b" text-anchor="end">طريقة الدفع المعتمدة: حوالة مصرفية مسبقة + كاش عند التسليم</text>
-
-  <!-- Official Stamp & Seal of Purchase -->
-  <rect x="55" y="705" width="690" height="160" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
-  <text x="725" y="740" font-family="'Segoe UI', Tajawal, sans-serif" font-size="13" font-weight="900" fill="#1e3a8a" text-anchor="end">اعتماد وتجهيز الطلب لدى متجر Darp</text>
-  <text x="725" y="770" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" fill="#475569" text-anchor="end">تم التحقق من المنتجات ومطابقتها للمواصفات المطلوبة وجاري شحنها إلى اليمن.</text>
-
-  <circle cx="170" cy="785" r="45" fill="none" stroke="#2563eb" stroke-width="2.5" stroke-dasharray="5 3"/>
-  <text x="170" y="775" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" font-weight="900" fill="#2563eb" text-anchor="middle">Darp</text>
-  <text x="170" y="792" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" font-weight="bold" fill="#2563eb" text-anchor="middle">طلب معتمد</text>
-  <text x="170" y="808" font-family="monospace" font-size="9" fill="#2563eb" text-anchor="middle">VERIFIED</text>
-
-  <!-- Footer -->
-  <rect x="55" y="890" width="690" height="70" rx="8" fill="#1e3a8a" fill-opacity="0.05"/>
-  <text x="400" y="920" font-family="'Segoe UI', Tajawal, sans-serif" font-size="12" font-weight="bold" fill="#1e3a8a" text-anchor="middle">فاتورة شراء إلكترونية صادرة من متجر Darp</text>
-  <text x="400" y="942" font-family="'Segoe UI', Tajawal, sans-serif" font-size="11" fill="#64748b" text-anchor="middle">إنستغرام: top_stoer_ye@ | واتساب: 784960100 | هاتف: 781930996</text>
-</svg>
-`);
-
 // Generate Default Demo Shipment
 export const INITIAL_DEMO_SHIPMENTS: Shipment[] = [
   {
@@ -546,11 +362,6 @@ export const INITIAL_DEMO_SHIPMENTS: Shipment[] = [
     orderNumber: 'ORD-10042',
     totalAmount: 45000,
     paidAmount: 45000,
-    orderInvoiceUrl: SAMPLE_ORDER_INVOICE_IMAGE,
-    orderInvoiceFileType: 'image',
-    orderInvoiceFileName: 'فاتورة-شراء-الطلب-ORD-10042.png',
-    orderInvoiceUploadedAt: '2026-08-26T08:30:00.000Z',
-    orderInvoiceNotes: 'فاتورة شراء المنتجات الأصلية المحجوزة لدى متجر Darp',
     stages: [
       {
         stageNumber: 1,
@@ -705,20 +516,12 @@ export const INITIAL_DEMO_SHIPMENTS: Shipment[] = [
     estimatedDelivery: '2026-08-20T18:00:00.000Z',
     controlMode: 'manual',
     notes: 'تم التسليم بنجاح مع توقيع العميل',
-    deliveryInvoiceId: 'INV-2026-0820-001',
     deliveryDate: '2026-08-20T17:00:00.000Z',
     orderLocation: 'صنعاء - معين',
     orderNumber: 'ORD-10025',
     totalAmount: 30000,
     paidAmount: 20000,
     remainingAmount: 10000,
-    deliveryInvoiceImage: SAMPLE_DELIVERY_INVOICE_IMAGE,
-    proofOfDeliveryImage: SAMPLE_DELIVERY_INVOICE_IMAGE,
-    orderInvoiceUrl: SAMPLE_ORDER_INVOICE_IMAGE,
-    orderInvoiceFileType: 'image',
-    orderInvoiceFileName: 'فاتورة-شراء-الطلب-ORD-10025.png',
-    orderInvoiceUploadedAt: '2026-08-05T09:30:00.000Z',
-    orderInvoiceNotes: 'فاتورة شراء معتمدة ومطابقة لمحتويات الشحنة',
     stages: generateCompletedStagesForShipment('Shenzhen, China', 'صنعاء، اليمن', '2026-08-05T09:00:00.000Z'),
   },
   {
@@ -949,43 +752,6 @@ export const DEFAULT_DELIVERY_AGENTS: DeliveryAgent[] = [
     phone: '784960100',
     vehicle: 'دراجة نارية',
     notes: 'مندوب التوصيل المركزي',
-  },
-];
-
-export const INITIAL_DEMO_INVOICES: DeliveryInvoice[] = [
-  {
-    id: 'inv-demo-001',
-    deliveryInvoiceId: 'inv-demo-001',
-    customerId: 'cust-001',
-    orderId: 'ORD-10025',
-    shipmentId: 'ship-004',
-    trackingNumber: 'TS-2026-00152',
-    invoiceNumber: 'INV-2026-0820-001',
-    customerName: 'عميل Darp',
-    customerPhone: '771234567',
-    customerAddress: 'صنعاء، مديرية معين، شارع الستين - عصر',
-    agentId: 'agent-01',
-    agentName: 'أسامة السعيدي',
-    agentPhone: '775210943',
-    recipientName: 'عميل Darp',
-    recipientPhone: '771234567',
-    orderDate: '2026-08-05',
-    orderLocation: 'صنعاء - معين',
-    itemsCount: 3,
-    totalAmount: 30000,
-    paidAmount: 20000,
-    remainingAmount: 10000,
-    deliveryFee: 1500,
-    paymentMethod: 'wallet',
-    paymentReference: 'TX-984210-KURAIMI',
-    paymentStatus: 'partial',
-    deliveryDate: '2026-08-20T17:00:00.000Z',
-    deliveryStatus: 'delivered',
-    proofPhoto: SAMPLE_DELIVERY_INVOICE_IMAGE,
-    proofUrl: SAMPLE_DELIVERY_INVOICE_IMAGE,
-    notes: 'تم استلام وتفتيش الطرد بالكامل والدفع الجزئي عبر محفظة الكريمي والمتبقي 10,000 ريال',
-    createdAt: '2026-08-20T17:00:00.000Z',
-    createdBy: 'أسامة السعيدي',
   },
 ];
 

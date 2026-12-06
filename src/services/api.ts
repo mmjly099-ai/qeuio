@@ -10,7 +10,6 @@ import {
   AdminCredentials,
   TrackingVerificationResult,
   ControlMode,
-  DeliveryInvoice,
   DeliveryAgent,
   AuditLog,
   PointsLedgerEntry,
@@ -40,6 +39,23 @@ import {
   shouldDispatchCustomerNotifications,
 } from './firestoreConcurrency';
 import { LocalStore } from './storage';
+import {
+  readSyncQueue,
+  enqueueShipmentSync,
+  markShipmentSyncConfirmed,
+  drainSyncQueueBatch,
+  wakeOfflineDeferredSyncEntries,
+  getSyncQueueStats as readSyncQueueStats,
+  SYNC_QUEUE_STORAGE_KEY,
+} from './syncQueue';
+import {
+  getCachedCustomerShipments,
+  setCachedCustomerShipments,
+  invalidateCustomerShipmentsCache as clearCustomerShipmentsCache,
+  projectShipmentForCustomerList,
+  deduplicateCustomerShipmentsByTracking,
+  type CustomerShipmentsPagination,
+} from './customerShipmentsCache';
 import {
   evaluateShipmentStatus,
   manuallyAdvanceShipmentStage,
@@ -268,11 +284,11 @@ async function resolveShipmentById(id: string): Promise<{ shipments: Shipment[];
       }
     } catch {}
     try {
-      const cloudList = await Promise.race([
-        FirebaseStore.getAllShipments(),
-        new Promise<Shipment[]>((res) => setTimeout(() => res([]), 4000)),
+      // B4-B: Direct single-document read (1 Firestore read instead of full collection scan)
+      const cloudShip = await Promise.race([
+        FirebaseStore.getShipmentById(id).catch(() => null),
+        new Promise<Shipment | null>((res) => setTimeout(() => res(null), 4000)),
       ]);
-      const cloudShip = Array.isArray(cloudList) ? cloudList.find((s) => s.id === id) : undefined;
       if (cloudShip && cloudShip.id) {
         LocalStore.saveShipment(cloudShip);
         shipments = LocalStore.getShipments();
@@ -374,15 +390,7 @@ function setShipmentSyncRecord(
 }
 
 function readPendingCloudIds(): string[] {
-  try {
-    if (typeof localStorage === 'undefined') return [];
-    const raw = localStorage.getItem(PENDING_CLOUD_SYNC_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id.length > 0) : [];
-  } catch {
-    return [];
-  }
+  return readSyncQueue().map((e) => e.shipmentId);
 }
 
 function writePendingCloudIds(ids: string[]): void {
@@ -391,8 +399,17 @@ function writePendingCloudIds(ids: string[]): void {
     const unique = Array.from(new Set(ids.filter(Boolean))).slice(-500);
     if (unique.length === 0) {
       localStorage.removeItem(PENDING_CLOUD_SYNC_KEY);
-    } else {
-      localStorage.setItem(PENDING_CLOUD_SYNC_KEY, JSON.stringify(unique));
+      localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
+      return;
+    }
+    const keepSet = new Set(unique);
+    for (const existing of readSyncQueue()) {
+      if (!keepSet.has(existing.shipmentId)) {
+        markShipmentSyncConfirmed(existing.shipmentId);
+      }
+    }
+    for (const id of unique) {
+      enqueueShipmentSync(id);
     }
   } catch {
     // ignore storage quota errors
@@ -401,19 +418,12 @@ function writePendingCloudIds(ids: string[]): void {
 
 function markPendingCloudShipment(id: string): void {
   if (!id) return;
-  const current = readPendingCloudIds();
-  if (!current.includes(id)) {
-    current.push(id);
-    writePendingCloudIds(current);
-  }
+  enqueueShipmentSync(id);
 }
 
 function clearPendingCloudShipment(id: string): void {
   if (!id) return;
-  const current = readPendingCloudIds();
-  if (current.includes(id)) {
-    writePendingCloudIds(current.filter((item) => item !== id));
-  }
+  markShipmentSyncConfirmed(id);
 }
 
 function formatCloudError(reason: unknown): string {
@@ -439,6 +449,8 @@ async function syncShipmentWithServerAndCloud(
     operationId?: string;
   }
 ): Promise<Shipment> {
+  // B4-B Phase 9B: Invalidate customer shipments cache so updates propagate immediately
+  clearCustomerShipmentsCache();
   if (getAdminToken()) {
     await TrackingAPI.ensureServerAdminSession().catch((err) => {
       recordMutationFailure('ensureServerAdminSession', err, { targetId: updated.id });
@@ -1265,9 +1277,20 @@ export const TrackingAPI = {
    * Safe customer lookup: returns ONLY sanitized customer-owned orders matching the verified phone number.
    * Merges Express + Cloud Firestore `/public_phone_tracking` + local sanitized cache cleanly.
    */
+  invalidateCustomerShipmentsCache(phone?: string): void {
+    clearCustomerShipmentsCache(phone);
+  },
+
   async getShipmentsByPhone(
     phone: string,
-    options?: { orderId?: string }
+    options?: {
+      orderId?: string;
+      force?: boolean;
+      limit?: number;
+      offset?: number;
+      compact?: boolean;
+      ttlMs?: number;
+    }
   ): Promise<{
     success: boolean;
     statusCode?: number;
@@ -1280,6 +1303,8 @@ export const TrackingAPI = {
       completed: number;
       pending: number;
     };
+    pagination?: CustomerShipmentsPagination;
+    fromCache?: boolean;
     error?: string;
   }> {
     const cleanPhone = cleanPhoneNumber(phone);
@@ -1295,6 +1320,50 @@ export const TrackingAPI = {
       };
     }
 
+    const applySliceAndProjection = (
+      list: Shipment[],
+      stats: { total: number; current: number; delayed: number; completed: number; pending: number }
+    ) => {
+      let sliced = list;
+      let pagination: CustomerShipmentsPagination | undefined;
+      if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
+        const limit = Math.min(100, Math.max(1, Math.floor(options.limit)));
+        const offset =
+          options.offset !== undefined && Number.isFinite(options.offset) && options.offset > 0
+            ? Math.floor(options.offset)
+            : 0;
+        sliced = list.slice(offset, offset + limit);
+        const hasMore = offset + sliced.length < list.length;
+        pagination = {
+          total: list.length,
+          limit,
+          offset,
+          hasMore,
+          nextOffset: hasMore ? offset + sliced.length : null,
+        };
+      }
+      const projected =
+        options?.compact === true ? sliced.map((s) => projectShipmentForCustomerList(s)) : sliced;
+      return { shipments: projected, stats, pagination };
+    };
+
+    // B4-B Phase 9B: Serve valid scoped TTL cache on return without extra Firestore/API reads
+    if (!options?.force) {
+      const cached = getCachedCustomerShipments(cleanPhone, options?.orderId);
+      if (cached) {
+        const view = applySliceAndProjection(cached.shipments, cached.stats);
+        return {
+          success: true,
+          statusCode: 200,
+          phone: cleanPhone,
+          shipments: view.shipments,
+          stats: view.stats,
+          ...(view.pagination ? { pagination: view.pagination } : {}),
+          fromCache: true,
+        };
+      }
+    }
+
     let serverConnectionFailed = false;
     let serverShipments: Shipment[] = [];
 
@@ -1306,7 +1375,11 @@ export const TrackingAPI = {
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ phone, orderId: options?.orderId }),
+              body: JSON.stringify({
+                phone,
+                orderId: options?.orderId,
+                compact: options?.compact === true ? true : undefined,
+              }),
             },
             10000,
             1
@@ -1400,7 +1473,10 @@ export const TrackingAPI = {
     serverShipments.forEach(addCandidate);
     (cloudRes.shipments || []).forEach(addCandidate);
 
-    const mergedList = Array.from(mergedById.values());
+    const mergedList = deduplicateCustomerShipmentsByTracking(
+      Array.from(mergedById.values()),
+      phone
+    );
 
     if (options?.orderId && mergedList.length === 0 && (cloudRes.reachable || !serverConnectionFailed)) {
       return {
@@ -1432,12 +1508,22 @@ export const TrackingAPI = {
       pending: mergedList.filter((s) => s.status === 'pending').length,
     };
 
+    // Store customer-scoped snapshot in short-lived memory cache (never touches sync queue)
+    setCachedCustomerShipments(
+      cleanPhone,
+      { shipments: mergedList, stats },
+      { orderId: options?.orderId, ttlMs: options?.ttlMs }
+    );
+
+    const view = applySliceAndProjection(mergedList, stats);
     return {
       success: true,
       statusCode: 200,
       phone: cleanPhone,
-      shipments: mergedList,
-      stats,
+      shipments: view.shipments,
+      stats: view.stats,
+      ...(view.pagination ? { pagination: view.pagination } : {}),
+      fromCache: false,
     };
   },
 
@@ -1621,10 +1707,9 @@ export const TrackingAPI = {
           })
             .then((r) => (r.ok ? r.json() : null))
             .catch(() => null),
+          // B4-B: Direct single-document read (1 Firestore read instead of full collection scan)
           Promise.race([
-            FirebaseStore.getAllShipments()
-              .then((all) => all.find((s) => s.id === id) || null)
-              .catch(() => null),
+            FirebaseStore.getShipmentById(id).catch(() => null),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
           ]),
         ]);
@@ -1794,13 +1879,6 @@ export const TrackingAPI = {
         ),
         notes: c.notes?.trim() || '',
         isDelivered: isCustDelivered,
-        orderInvoiceUrl: c.orderInvoiceUrl,
-        orderInvoicePdf: c.orderInvoicePdf,
-        orderInvoiceFileType: c.orderInvoiceFileType,
-        orderInvoiceFileName: c.orderInvoiceFileName,
-        orderInvoiceFileSize: c.orderInvoiceFileSize,
-        orderInvoiceUploadedAt: c.orderInvoiceUploadedAt,
-        orderInvoiceNotes: c.orderInvoiceNotes,
         updatedAt: now,
       };
     });
@@ -2139,14 +2217,6 @@ export const TrackingAPI = {
           notes: c.notes?.trim() || '',
           isDelivered: isCustDelivered,
           deliveryDate: isCustDelivered ? (c.deliveryDate || prevSub?.deliveryDate || now) : undefined,
-          deliveryInvoiceId: c.deliveryInvoiceId ?? prevSub?.deliveryInvoiceId,
-          orderInvoiceUrl: c.orderInvoiceUrl,
-          orderInvoicePdf: c.orderInvoicePdf,
-          orderInvoiceFileType: c.orderInvoiceFileType,
-          orderInvoiceFileName: c.orderInvoiceFileName,
-          orderInvoiceFileSize: c.orderInvoiceFileSize,
-          orderInvoiceUploadedAt: c.orderInvoiceUploadedAt ?? prevSub?.orderInvoiceUploadedAt,
-          orderInvoiceNotes: c.orderInvoiceNotes ?? prevSub?.orderInvoiceNotes,
           isStageCustomized: c.isStageCustomized ?? prevSub?.isStageCustomized,
           excludeFromAutoSync: c.excludeFromAutoSync ?? prevSub?.excludeFromAutoSync,
           excludeReason: c.excludeReason ?? prevSub?.excludeReason,
@@ -3557,552 +3627,6 @@ export const TrackingAPI = {
     return withTimestamp;
   },
 
-  /**
-   * Upload / Set Delivery Invoice File (Image or PDF) as Proof of Delivery
-   */
-  async uploadDeliveryInvoiceImage(
-    shipmentId: string,
-    imageDataUrl: string,
-    deliveryData?: {
-      deliveryDate?: string;
-      recipientName?: string;
-      recipientPhone?: string;
-      notes?: string;
-      markAsDelivered?: boolean;
-      targetCustomerId?: string;
-      fileType?: 'image' | 'pdf';
-      fileName?: string;
-      fileSize?: number;
-    },
-    user?: { id: string; name: string }
-  ): Promise<{ success: boolean; shipment?: Shipment; invoice?: DeliveryInvoice; error?: string }> {
-    const isPdf =
-      deliveryData?.fileType === 'pdf' ||
-      imageDataUrl.startsWith('data:application/pdf') ||
-      Boolean(deliveryData?.fileName && deliveryData.fileName.toLowerCase().endsWith('.pdf'));
-    const fileType: 'image' | 'pdf' = isPdf ? 'pdf' : 'image';
-
-    try {
-      const res = await fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/delivery-invoice-image`, {
-        method: 'POST',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          image: imageDataUrl,
-          fileDataUrl: imageDataUrl,
-          fileType,
-          ...deliveryData,
-          user,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.shipment) {
-          const shipments = LocalStore.getShipments();
-          LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? data.shipment : s)));
-          FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-            recordMutationFailure('deliveryInvoice.saveShipment', err, { targetId: data.shipment?.id });
-          });
-          if (data.invoice) {
-            LocalStore.saveInvoice(
-              { ...data.invoice, targetCustomerId: deliveryData?.targetCustomerId } as DeliveryInvoice,
-              user
-            );
-          }
-          return data;
-        }
-      }
-    } catch {
-      // Fallback silently to local store
-    }
-
-    // Local fallback
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) {
-      return { success: false, error: 'الشحنة غير موجودة' };
-    }
-
-    const nowIso = new Date().toISOString();
-    const deliveryDate = deliveryData?.deliveryDate || nowIso;
-    const recipientPhone = deliveryData?.recipientPhone || shipment.phone;
-    const shouldMarkDelivered = deliveryData?.markAsDelivered !== false;
-    const fileName =
-      deliveryData?.fileName || (isPdf ? `فاتورة-تسليم-${shipment.trackingNumber}.pdf` : `صورة-فاتورة-${shipment.trackingNumber}.png`);
-
-    const subs = shipment.additionalCustomers || [];
-    const isPrimaryExplicit =
-      deliveryData?.targetCustomerId === 'primary' ||
-      (Boolean(shipment.customerId) && deliveryData?.targetCustomerId === shipment.customerId);
-    const targetSub = !isPrimaryExplicit
-      ? deliveryData?.targetCustomerId
-        ? subs.find((c) => c.id === deliveryData.targetCustomerId)
-        : !isPhoneMatching(shipment.phone, recipientPhone)
-        ? subs.find((c) => isPhoneMatching(c.phone, recipientPhone))
-        : undefined
-      : undefined;
-    const isSubCustomerOnly = Boolean(targetSub && subs.length > 0);
-
-    let updatedShipment: Shipment = {
-      ...shipment,
-      deliveryInvoiceImage: imageDataUrl,
-      proofOfDeliveryImage: imageDataUrl,
-      deliveryInvoicePdf: isPdf ? imageDataUrl : shipment.deliveryInvoicePdf,
-      deliveryInvoiceFileType: fileType,
-      deliveryInvoiceFileName: fileName,
-      deliveryInvoiceFileSize: deliveryData?.fileSize,
-      deliveryProofNotes: deliveryData?.notes || shipment.deliveryProofNotes,
-      deliveredBy: user?.name || 'فريق تسليم Darp',
-      updatedAt: nowIso,
-    };
-
-    if (shouldMarkDelivered) {
-      if (isSubCustomerOnly && targetSub) {
-        updatedShipment.additionalCustomers = subs.map((c) => {
-          if (c.id !== targetSub.id) return c;
-          return {
-            ...c,
-            isDelivered: true,
-            status: 'completed' as ShipmentStatus,
-            currentStageNumber: 8,
-            currentStage: 'تم التسليم بنجاح',
-            deliveryDate,
-            isStageCustomized: true,
-            excludeFromAutoSync: true,
-            excludeReason: 'تم التسليم وإثبات الاستلام',
-            stages: buildCustomerStagesFromStageNumber(
-              shipment.stages,
-              8,
-              'completed',
-              c.stages,
-              deliveryDate,
-              shipment.origin,
-              c.orderLocation || c.deliveryAddress || shipment.destination,
-              true
-            ),
-            updatedAt: nowIso,
-          };
-        });
-      } else {
-        const deliveredLocation =
-          shipment.orderLocation || shipment.destination || shipment.currentLocation;
-        const rebuiltStages = buildCustomerStagesFromStageNumber(
-          shipment.stages,
-          8,
-          'completed',
-          shipment.stages,
-          deliveryDate,
-          shipment.origin,
-          deliveredLocation,
-          true
-        );
-        updatedShipment = {
-          ...updatedShipment,
-          status: 'completed',
-          currentStageNumber: 8,
-          currentStage: 'تم التسليم بنجاح',
-          currentLocation: deliveredLocation,
-          deliveredAt: deliveryDate,
-          deliveryDate,
-          stages: rebuiltStages,
-          ...(subs.length > 0
-            ? {
-                additionalCustomers: subs.map((sub) =>
-                  shouldSmartExcludeCustomer(sub).exclude
-                    ? sub
-                    : {
-                        ...sub,
-                        isDelivered: true,
-                        status: 'completed' as ShipmentStatus,
-                        currentStageNumber: 8,
-                        currentStage: 'تم التسليم بنجاح',
-                        deliveryDate: sub.deliveryDate || deliveryDate,
-                        stages: buildCustomerStagesFromStageNumber(
-                          rebuiltStages,
-                          8,
-                          'completed',
-                          sub.stages,
-                          deliveryDate,
-                          shipment.origin,
-                          sub.orderLocation || sub.deliveryAddress || shipment.destination,
-                          true
-                        ),
-                        updatedAt: nowIso,
-                      }
-                ),
-              }
-            : {}),
-        };
-      }
-    }
-
-    const updatedShipments = shipments.map((s) => (s.id === shipmentId ? updatedShipment : s));
-    LocalStore.saveShipments(updatedShipments);
-    FirebaseStore.saveShipmentWithStatus(updatedShipment).catch((err) => {
-      recordMutationFailure('deliveryInvoiceLocal.saveShipment', err, { targetId: updatedShipment?.id });
-    });
-
-    LocalStore.saveEvent({
-      id: `evt-proof-${Date.now()}`,
-      shipmentId,
-      type: 'delivery',
-      title: isPdf ? '📄 تم رفع ملف PDF لفاتورة تسليم الطلب (إثبات التسليم)' : '📸 تم رفع صورة فاتورة تسليم الطلب (إثبات التسليم)',
-      description: isPdf
-        ? `تم توثيق ورفع ملف PDF رسمي لفاتورة التسليم (${fileName}) وتأكيد استلام الطلب رسمياً.`
-        : 'تم توثيق ورفع صورة فاتورة التسليم وتأكيد استلام الطلب رسمياً.',
-      stage: 'المرحلة 8: التوصيل إلى العميل',
-      createdAt: nowIso,
-      createdBy: user?.name || 'مدير نظام Darp',
-      imageUrl: !isPdf ? imageDataUrl : undefined,
-      ...(isSubCustomerOnly && targetSub
-        ? { isPrivateAdmin: true, targetCustomerId: targetSub.id, targetCustomerPhone: targetSub.phone }
-        : {}),
-    });
-
-    const invoice = LocalStore.getInvoices().find(
-      (i) =>
-        (i.shipmentId === shipmentId || i.trackingNumber === shipment.trackingNumber) &&
-        (!isSubCustomerOnly ||
-          isPhoneMatching(i.customerPhone, targetSub!.phone) ||
-          isPhoneMatching(i.recipientPhone, targetSub!.phone))
-    );
-    if (invoice) {
-      invoice.proofUrl = imageDataUrl;
-      if (isPdf) {
-        invoice.proofPdf = imageDataUrl;
-      } else {
-        invoice.proofPhoto = imageDataUrl;
-      }
-      invoice.proofFileType = fileType;
-      invoice.proofFileName = fileName;
-      if (deliveryData?.fileSize) invoice.proofFileSize = deliveryData.fileSize;
-      invoice.deliveryDate = deliveryDate;
-      LocalStore.saveInvoice(
-        { ...invoice, targetCustomerId: deliveryData?.targetCustomerId } as DeliveryInvoice,
-        user
-      );
-    }
-
-    return { success: true, shipment: updatedShipment, invoice };
-  },
-
-  /**
-   * Remove Delivery Invoice Image from Shipment
-   */
-  async removeDeliveryInvoiceImage(
-    shipmentId: string,
-    user?: { id: string; name: string }
-  ): Promise<{ success: boolean; shipment?: Shipment }> {
-    try {
-      await fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/delivery-invoice-image`, {
-        method: 'DELETE',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ user }),
-      });
-    } catch {}
-
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) return { success: false };
-
-    const updated: Shipment = {
-      ...shipment,
-      deliveryInvoiceImage: undefined,
-      proofOfDeliveryImage: undefined,
-      updatedAt: new Date().toISOString(),
-    };
-
-    LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? updated : s)));
-    return { success: true, shipment: updated };
-  },
-
-  // ==========================================
-  // Order Invoice (Purchase Bill - PDF / Image)
-  // ==========================================
-  async uploadOrderInvoice(
-    shipmentId: string,
-    fileDataUrl: string,
-    metadata?: {
-      fileType?: 'image' | 'pdf';
-      fileName?: string;
-      fileSize?: number;
-      notes?: string;
-    },
-    user?: AdminUser
-  ): Promise<{ success: boolean; shipment?: Shipment; error?: string }> {
-    try {
-      const res = await fetch(`/api/shipments/${shipmentId}/order-invoice`, {
-        method: 'POST',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          fileDataUrl,
-          fileType: metadata?.fileType,
-          fileName: metadata?.fileName,
-          fileSize: metadata?.fileSize,
-          notes: metadata?.notes,
-          user: user ? { id: user.id, name: user.name } : undefined,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.success && data.shipment) {
-          const shipments = LocalStore.getShipments();
-          LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? data.shipment : s)));
-          FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-            recordMutationFailure('uploadOrderInvoice.firestoreMirror', err, { targetId: shipmentId });
-          });
-          return data;
-        }
-      }
-    } catch {
-      // Fall through to local implementation
-    }
-
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) return { success: false, error: 'الشحنة غير موجودة' };
-
-    const isPdf =
-      metadata?.fileType === 'pdf' ||
-      fileDataUrl.startsWith('data:application/pdf') ||
-      Boolean(metadata?.fileName && metadata.fileName.toLowerCase().endsWith('.pdf'));
-
-    const fileType: 'image' | 'pdf' = isPdf ? 'pdf' : 'image';
-    const fileName =
-      metadata?.fileName ||
-      (isPdf
-        ? `فاتورة-الطلب-${shipment.orderNumber || shipment.orderId || shipment.trackingNumber}.pdf`
-        : `صورة-فاتورة-الطلب-${shipment.orderNumber || shipment.orderId || shipment.trackingNumber}.png`);
-
-    const nowIso = new Date().toISOString();
-    const updatedShipment: Shipment = {
-      ...shipment,
-      orderInvoiceUrl: fileDataUrl,
-      orderInvoicePdf: isPdf ? fileDataUrl : undefined,
-      orderInvoiceFileType: fileType,
-      orderInvoiceFileName: fileName,
-      orderInvoiceFileSize: metadata?.fileSize,
-      orderInvoiceNotes: metadata?.notes,
-      orderInvoiceUploadedAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? updatedShipment : s)));
-    FirebaseStore.saveShipmentWithStatus(updatedShipment, {
-      expectedVersion: readDocumentVersion(shipment),
-    }).catch((err) => {
-      recordMutationFailure('uploadOrderInvoice.firestoreSave', err, { targetId: shipmentId });
-    });
-
-    LocalStore.saveEvent({
-      id: `evt-order-inv-${Date.now()}`,
-      shipmentId,
-      type: 'order_invoice_uploaded',
-      title: isPdf ? '📄 تم إرفاق ملف PDF لفاتورة الطلب الأصلية' : '📸 تم إرفاق صورة فاتورة الطلب الأصلية',
-      description: isPdf
-        ? `تم إرفاق ملف PDF رسمي لفاتورة شراء الطلب الأصلية (${fileName}).`
-        : `تم إرفاق صورة فاتورة شراء الطلب الأصلية (${fileName}).`,
-      stage: shipment.currentStage,
-      createdAt: nowIso,
-      createdBy: user?.name || 'مدير نظام Darp',
-    });
-
-    return { success: true, shipment: updatedShipment };
-  },
-
-  async removeOrderInvoice(
-    shipmentId: string,
-    user?: AdminUser
-  ): Promise<{ success: boolean; shipment?: Shipment }> {
-    try {
-      const res = await fetch(`/api/shipments/${shipmentId}/order-invoice`, {
-        method: 'DELETE',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ user: user ? { id: user.id, name: user.name } : undefined }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.success && data.shipment) {
-          const shipments = LocalStore.getShipments();
-          LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? data.shipment : s)));
-          FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-            recordMutationFailure('removeOrderInvoice.firestoreMirror', err, { targetId: shipmentId });
-          });
-          return data;
-        }
-      }
-    } catch {}
-
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) return { success: false };
-
-    const updated: Shipment = {
-      ...shipment,
-      orderInvoiceUrl: undefined,
-      orderInvoicePdf: undefined,
-      orderInvoiceFileType: undefined,
-      orderInvoiceFileName: undefined,
-      orderInvoiceFileSize: undefined,
-      orderInvoiceUploadedAt: undefined,
-      orderInvoiceNotes: undefined,
-      updatedAt: new Date().toISOString(),
-    };
-
-    LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? updated : s)));
-    FirebaseStore.saveShipmentWithStatus(updated, {
-      expectedVersion: readDocumentVersion(shipment),
-    }).catch((err) => {
-      recordMutationFailure('removeOrderInvoice.firestoreSave', err, { targetId: shipmentId });
-    });
-    return { success: true, shipment: updated };
-  },
-
-  async uploadCustomerOrderInvoice(
-    shipmentId: string,
-    customerId: string,
-    fileDataUrl: string,
-    metadata?: {
-      fileType?: 'image' | 'pdf';
-      fileName?: string;
-      fileSize?: number;
-      notes?: string;
-    },
-    user?: AdminUser
-  ): Promise<{ success: boolean; shipment?: Shipment; error?: string }> {
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) return { success: false, error: 'الشحنة غير موجودة' };
-
-    const isPdf =
-      metadata?.fileType === 'pdf' ||
-      fileDataUrl.startsWith('data:application/pdf') ||
-      Boolean(metadata?.fileName && metadata.fileName.toLowerCase().endsWith('.pdf'));
-
-    const fileType: 'image' | 'pdf' = isPdf ? 'pdf' : 'image';
-    const nowIso = new Date().toISOString();
-    const isPrimary = customerId === 'primary' || customerId === shipment.customerId;
-
-    let updatedShipment: Shipment;
-
-    if (isPrimary) {
-      const fileName =
-        metadata?.fileName ||
-        (isPdf
-          ? `فاتورة-شراء-${shipment.customerName}-${shipment.trackingNumber}.pdf`
-          : `صورة-فاتورة-شراء-${shipment.customerName}-${shipment.trackingNumber}.png`);
-
-      updatedShipment = {
-        ...shipment,
-        orderInvoiceUrl: fileDataUrl,
-        orderInvoicePdf: isPdf ? fileDataUrl : undefined,
-        orderInvoiceFileType: fileType,
-        orderInvoiceFileName: fileName,
-        orderInvoiceFileSize: metadata?.fileSize,
-        orderInvoiceNotes: metadata?.notes,
-        orderInvoiceUploadedAt: nowIso,
-        updatedAt: nowIso,
-      };
-    } else {
-      const additional = shipment.additionalCustomers || [];
-      const targetCust = additional.find((c) => c.id === customerId);
-      const custName = targetCust?.name || 'العميل';
-      const fileName =
-        metadata?.fileName ||
-        (isPdf
-          ? `فاتورة-شراء-${custName}-${shipment.trackingNumber}.pdf`
-          : `صورة-فاتورة-شراء-${custName}-${shipment.trackingNumber}.png`);
-
-      const updatedCustomers = additional.map((c) => {
-        if (c.id === customerId) {
-          return {
-            ...c,
-            orderInvoiceUrl: fileDataUrl,
-            orderInvoicePdf: isPdf ? fileDataUrl : undefined,
-            orderInvoiceFileType: fileType,
-            orderInvoiceFileName: fileName,
-            orderInvoiceFileSize: metadata?.fileSize,
-            orderInvoiceNotes: metadata?.notes,
-            orderInvoiceUploadedAt: nowIso,
-          };
-        }
-        return c;
-      });
-
-      updatedShipment = {
-        ...shipment,
-        additionalCustomers: updatedCustomers,
-        updatedAt: nowIso,
-      };
-    }
-
-    LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? updatedShipment : s)));
-
-    LocalStore.saveEvent({
-      id: `evt-cust-inv-${Date.now()}`,
-      shipmentId,
-      type: 'order_invoice_uploaded',
-      title: isPdf ? '📄 تم إرفاق ملف PDF لفاتورة الشراء' : '📸 تم إرفاق صورة فاتورة الشراء',
-      description: `تم إرفاق فاتورة الشراء للعميل بنجاح (${metadata?.fileName || 'ملف الفاتورة'}).`,
-      stage: shipment.currentStage,
-      createdAt: nowIso,
-      createdBy: user?.name || 'مدير نظام Darp',
-    });
-
-    return { success: true, shipment: updatedShipment };
-  },
-
-  async removeCustomerOrderInvoice(
-    shipmentId: string,
-    customerId: string,
-    user?: AdminUser
-  ): Promise<{ success: boolean; shipment?: Shipment }> {
-    const shipments = LocalStore.getShipments();
-    const shipment = shipments.find((s) => s.id === shipmentId);
-    if (!shipment) return { success: false };
-
-    const isPrimary = customerId === 'primary' || customerId === shipment.customerId;
-    let updated: Shipment;
-
-    if (isPrimary) {
-      updated = {
-        ...shipment,
-        orderInvoiceUrl: undefined,
-        orderInvoicePdf: undefined,
-        orderInvoiceFileType: undefined,
-        orderInvoiceFileName: undefined,
-        orderInvoiceFileSize: undefined,
-        orderInvoiceUploadedAt: undefined,
-        orderInvoiceNotes: undefined,
-        updatedAt: new Date().toISOString(),
-      };
-    } else {
-      const updatedCustomers = (shipment.additionalCustomers || []).map((c) => {
-        if (c.id === customerId) {
-          return {
-            ...c,
-            orderInvoiceUrl: undefined,
-            orderInvoicePdf: undefined,
-            orderInvoiceFileType: undefined,
-            orderInvoiceFileName: undefined,
-            orderInvoiceFileSize: undefined,
-            orderInvoiceUploadedAt: undefined,
-            orderInvoiceNotes: undefined,
-          };
-        }
-        return c;
-      });
-
-      updated = {
-        ...shipment,
-        additionalCustomers: updatedCustomers,
-        updatedAt: new Date().toISOString(),
-      };
-    }
-
-    LocalStore.saveShipments(shipments.map((s) => (s.id === shipmentId ? updated : s)));
-    return { success: true, shipment: updated };
-  },
-
   async loginAdmin(email: string, password: string): Promise<AdminUser> {
     const storedCreds = LocalStore.getAdminCredentials();
     const inputEmail = email.trim().toLowerCase();
@@ -4376,7 +3900,18 @@ export const TrackingAPI = {
     return report;
   },
 
-  async flushPendingCloudSync(): Promise<{ synced: number; remaining: number }> {
+  getSyncQueueStats() {
+    return readSyncQueueStats();
+  },
+
+  async flushPendingCloudSync(options?: {
+    batchSize?: number;
+    forceRetryFailed?: boolean;
+  }): Promise<{ synced: number; remaining: number }> {
+    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+    if (isOnline) {
+      wakeOfflineDeferredSyncEntries();
+    }
     const pendingIds = readPendingCloudIds();
     if (pendingIds.length === 0) return { synced: 0, remaining: 0 };
     if (!hasVerifiedFirebaseAdminAuth()) {
@@ -4389,35 +3924,40 @@ export const TrackingAPI = {
     const notifs = LocalStore.getNotifications();
     const settings = LocalStore.getSettings();
 
-    let synced = 0;
-    for (const id of pendingIds) {
-      if (deletedSet.has(id)) {
-        clearPendingCloudShipment(id);
-        continue;
-      }
-      const ship = byId.get(id);
-      if (!ship) {
-        clearPendingCloudShipment(id);
-        continue;
-      }
-      try {
-        const ok = await FirebaseStore.saveShipment(ship, {
-          allShipments,
-          events: LocalStore.getEvents(ship.id),
-          notifications: notifs,
-          settings,
-        });
-        if (ok) {
-          clearPendingCloudShipment(id);
-          lastCloudSyncErrorMessage = null;
-          synced++;
+    const drainRes = await drainSyncQueueBatch(
+      async (entry) => {
+        if (deletedSet.has(entry.shipmentId)) {
+          return { ok: true };
         }
-      } catch (err) {
-        lastCloudSyncErrorMessage = formatCloudError(err);
+        const ship = byId.get(entry.shipmentId);
+        if (!ship) {
+          return { ok: true };
+        }
+        try {
+          const ok = await FirebaseStore.saveShipment(ship, {
+            allShipments,
+            events: LocalStore.getEvents(ship.id),
+            notifications: notifs,
+            settings,
+          });
+          if (ok) {
+            lastCloudSyncErrorMessage = null;
+            return { ok: true };
+          }
+          return { ok: false, error: new Error('Cloud save returned false') };
+        } catch (err) {
+          lastCloudSyncErrorMessage = formatCloudError(err);
+          return { ok: false, error: err };
+        }
+      },
+      {
+        batchSize: options?.batchSize ?? 5,
+        forceRetryFailed: options?.forceRetryFailed,
+        isOnline,
       }
-    }
+    );
 
-    return { synced, remaining: readPendingCloudIds().length };
+    return { synced: drainRes.synced, remaining: drainRes.remainingPending };
   },
 
   onCloudAuthChange(callback: (isVerifiedAdmin: boolean, email: string | null) => void): () => void {
@@ -4608,7 +4148,6 @@ export const TrackingAPI = {
     const redemptions = LocalStore.getRedemptions();
     const referrals = LocalStore.getReferrals();
     const loyaltySettings = LocalStore.getLoyaltySettings();
-    const invoices = LocalStore.getInvoices();
 
     await Promise.allSettled([
       FirebaseStore.syncBatchCustomers(mergedCustomers),
@@ -4620,7 +4159,6 @@ export const TrackingAPI = {
       ...ledger.slice(0, 50).map((e) => FirebaseStore.savePointsLedgerEntry(e)),
       ...redemptions.slice(0, 50).map((r) => FirebaseStore.saveRedemption(r)),
       ...referrals.slice(0, 50).map((r) => FirebaseStore.saveReferral(r)),
-      ...invoices.slice(0, 50).map((inv) => FirebaseStore.saveInvoice(inv)),
     ]);
 
     if (batchShipRes.status !== 'fulfilled') {
@@ -4682,128 +4220,6 @@ export const TrackingAPI = {
     } catch (error) {
       console.error('Error contacting AI Assistant:', error);
       return 'مرحباً بك! أنا مساعد Darp اللوجستي الذكي. يسعدني الإجابة عن مواعيد الشحن، مراحل التتبع، أو التخليص الجمركي.';
-    }
-  },
-
-  // ==========================================
-  // Delivery Invoices Management
-  // ==========================================
-  async getInvoices(filters?: {
-    customerId?: string;
-    shipmentId?: string;
-    trackingNumber?: string;
-    agentId?: string;
-    paymentStatus?: string;
-    paymentMethod?: string;
-    search?: string;
-  }): Promise<DeliveryInvoice[]> {
-    try {
-      const params = new URLSearchParams();
-      if (filters) {
-        Object.entries(filters).forEach(([k, v]) => {
-          if (v) params.append(k, v);
-        });
-      }
-      const res = await fetch(`/api/invoices?${params.toString()}`, {
-        headers: getAdminAuthHeaders(),
-      });
-      if (res.ok) {
-        const invoices = await res.json();
-        return invoices;
-      }
-    } catch (e) {
-      console.warn('API getInvoices fallback to local store:', e);
-    }
-    return LocalStore.getInvoices(filters);
-  },
-
-  async getInvoiceById(id: string): Promise<DeliveryInvoice | null> {
-    try {
-      const res = await fetch(`/api/invoices/${encodeURIComponent(id)}`, {
-        headers: getAdminAuthHeaders(),
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('API getInvoiceById fallback to local store:', e);
-    }
-    return LocalStore.getInvoiceById(id) || null;
-  },
-
-  async getInvoiceByShipmentId(shipmentId: string, phone?: string): Promise<DeliveryInvoice | null> {
-    try {
-      const url = `/api/invoices/shipment/${encodeURIComponent(shipmentId)}${phone ? `?phone=${encodeURIComponent(phone)}` : ''}`;
-      const res = await fetch(url, {
-        headers: getAdminAuthHeaders(),
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch (e) {
-      console.warn('API getInvoiceByShipmentId fallback to local store:', e);
-    }
-    return LocalStore.getInvoiceByShipmentId(shipmentId, phone) || null;
-  },
-
-  async getInvoicesByTrackingNumber(trackingNumber: string): Promise<DeliveryInvoice[]> {
-    return this.getInvoices({ trackingNumber });
-  },
-
-  async getInvoicesByCustomerPhone(phone: string): Promise<DeliveryInvoice[]> {
-    const invoices = await this.getInvoices();
-    const clean = cleanPhoneNumber(phone);
-    return invoices.filter(
-      (inv) =>
-        cleanPhoneNumber(inv.customerPhone) === clean ||
-        cleanPhoneNumber(inv.recipientPhone) === clean
-    );
-  },
-
-  async createDeliveryInvoice(
-    invoiceData: Partial<DeliveryInvoice> & { isCorrection?: boolean; targetCustomerId?: string },
-    user?: { id: string; name: string }
-  ): Promise<{ success: boolean; invoice?: DeliveryInvoice; shipment?: Shipment; error?: string }> {
-    try {
-      const res = await fetch('/api/invoices', {
-        method: 'POST',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ ...invoiceData, user }),
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        if (data.shipment) {
-          LocalStore.saveShipment(data.shipment);
-          FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-            recordMutationFailure('deliveryProof.saveShipment', err, { targetId: data.shipment?.id });
-          });
-        }
-        if (data.invoice) {
-          LocalStore.saveInvoice(
-            { ...data.invoice, targetCustomerId: invoiceData.targetCustomerId } as DeliveryInvoice,
-            user
-          );
-        }
-        return data;
-      } else {
-        return { success: false, error: data.error || 'فشل إنشاء الفاتورة', invoice: data.invoice };
-      }
-    } catch (e: any) {
-      console.warn('Server error on invoice creation, falling back to local store:', e);
-      // Fallback to local store
-      const localInvoice = LocalStore.saveInvoice(
-        { ...invoiceData, targetCustomerId: invoiceData.targetCustomerId } as DeliveryInvoice,
-        user
-      );
-      const updatedShip = invoiceData.shipmentId
-        ? LocalStore.getShipments().find((s) => s.id === invoiceData.shipmentId) || undefined
-        : undefined;
-      if (updatedShip) {
-        FirebaseStore.saveShipmentWithStatus(updatedShip).catch((err) => {
-          recordMutationFailure('deliveryProofLocal.saveShipment', err, { targetId: updatedShip?.id });
-        });
-      }
-      return { success: true, invoice: localInvoice, shipment: updatedShip };
     }
   },
 
@@ -4943,7 +4359,7 @@ export const TrackingAPI = {
     return allCustomers;
   },
 
-  async getCustomerDetails(id: string): Promise<{ customer: Customer; invoices: DeliveryInvoice[]; shipments: Shipment[] } | null> {
+  async getCustomerDetails(id: string): Promise<{ customer: Customer; shipments: Shipment[] } | null> {
     try {
       const res = await fetch(`/api/customers/${encodeURIComponent(id)}`, {
         headers: getAdminAuthHeaders(),
@@ -4956,11 +4372,10 @@ export const TrackingAPI = {
     }
     const customer = LocalStore.getCustomers().find((c) => c.id === id);
     if (!customer) return null;
-    const invoices = LocalStore.getInvoicesByCustomerId(id);
     const shipments = LocalStore.getShipments().filter(
       (s) => s.customerId === id || s.phone === customer.phone
     );
-    return { customer, invoices, shipments };
+    return { customer, shipments };
   },
 
   async saveCustomer(customer: Customer): Promise<Customer> {
@@ -5039,21 +4454,6 @@ export const TrackingAPI = {
     } catch {}
     const logs = LocalStore.getAuditLogs();
     return targetId ? logs.filter((l) => l.targetId === targetId) : logs;
-  },
-
-  // ==========================================
-  // Reports
-  // ==========================================
-  async getInvoiceReports(): Promise<any> {
-    try {
-      const res = await fetch('/api/reports/invoices', {
-        headers: getAdminAuthHeaders(),
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch {}
-    return null;
   },
 
   // ==========================================

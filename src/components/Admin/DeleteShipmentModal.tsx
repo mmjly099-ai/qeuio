@@ -10,8 +10,6 @@ import {
   Users,
   Copy,
   Check,
-  Receipt,
-  FileText,
   MapPin,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -53,11 +51,6 @@ export const DeleteShipmentModal: React.FC<DeleteShipmentModalProps> = ({
   const totalSubCustomers = targets.reduce(
     (acc, s) => acc + (s.additionalCustomers?.length || 0),
     0
-  );
-  const hasInvoices = targets.some(
-    (s) =>
-      Boolean(s.orderInvoiceUrl || s.orderInvoicePdf) ||
-      Boolean(s.deliveryInvoicePdf || s.deliveryInvoiceImage || s.proofOfDeliveryImage)
   );
 
   const handleCopy = (text: string) => {
@@ -203,16 +196,6 @@ export const DeleteShipmentModal: React.FC<DeleteShipmentModalProps> = ({
                     <Users className="w-4 h-4 text-amber-600 shrink-0" />
                     <span>
                       تحتوي على {primaryShipment.additionalCustomers.length} عملاء فرعيين إضافيين سيتم حذفهم مع هذه البوليصة.
-                    </span>
-                  </div>
-                )}
-
-                {/* Attached Invoices note */}
-                {hasInvoices && (
-                  <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 flex items-center gap-2 text-blue-800 dark:text-blue-200 text-[11px] font-semibold">
-                    <Receipt className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span>
-                      يوجد فواتير شراء أو إثبات تسليم مرفقة بهذه الشحنة.
                     </span>
                   </div>
                 )}

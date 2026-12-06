@@ -36,11 +36,6 @@ import { AIAssistantModal } from './components/AIAssistantModal';
 import { ExpediteShipmentModal } from './components/ExpediteShipmentModal';
 import { AdminLoginModal } from './components/Admin/AdminLoginModal';
 import { AdminDashboard } from './components/Admin/AdminDashboard';
-import { DeliveryInvoiceModal } from './components/Invoice/DeliveryInvoiceModal';
-import { DeliveryProofCard } from './components/ProofOfDelivery/DeliveryProofCard';
-import { UploadDeliveryProofModal } from './components/Admin/UploadDeliveryProofModal';
-import { OrderInvoiceCard } from './components/OrderInvoice/OrderInvoiceCard';
-import { UploadOrderInvoiceModal } from './components/Admin/UploadOrderInvoiceModal';
 import { SystemGuideModal } from './components/SystemGuideModal';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { ShipmentDetailsSkeleton } from './components/Skeletons/ShipmentDetailsSkeleton';
@@ -58,7 +53,7 @@ import {
   isPrivacyLeakingAlert,
   filterNotificationsForCustomer,
 } from './utils/stageEngine';
-import { AdminUser, Shipment, ShipmentCustomer, ShipmentEvent, ShipmentNotification, StoreSettings, DeliveryInvoice } from './types';
+import { AdminUser, Shipment, ShipmentCustomer, ShipmentEvent, ShipmentNotification, StoreSettings } from './types';
 import { DEFAULT_SETTINGS, DEFAULT_STAGE_CONFIG } from './data/initialData';
 
 export const App: React.FC = () => {
@@ -134,10 +129,6 @@ export const App: React.FC = () => {
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [shipmentInvoice, setShipmentInvoice] = useState<DeliveryInvoice | null>(null);
-  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
-  const [isUploadProofOpen, setIsUploadProofOpen] = useState(false);
-  const [isUploadOrderInvoiceOpen, setIsUploadOrderInvoiceOpen] = useState(false);
   const [refreshFeedback, setRefreshFeedback] = useState<string | null>(null);
 
   // Secret footer multiple-taps detection to open admin login
@@ -178,6 +169,11 @@ export const App: React.FC = () => {
     adminUserRef.current = adminUser;
   }, [adminUser]);
 
+  const currentViewRef = useRef(currentView);
+  useEffect(() => {
+    currentViewRef.current = currentView;
+  }, [currentView]);
+
   // Initial Load: Fast Non-Blocking Parallel Background Synchronization (Admin-gated for full dataset)
   useEffect(() => {
     const scopePhone = customerPhoneRef.current;
@@ -194,8 +190,8 @@ export const App: React.FC = () => {
 
     if (adminUserRef.current) {
       TrackingAPI.ensureServerAdminSession()
-        .then(() => Promise.all([TrackingAPI.getAllShipments(), TrackingAPI.syncWithServer()]))
-        .then(([shipmentsList]) => {
+        .then(() => TrackingAPI.getAllShipments())
+        .then((shipmentsList) => {
           if (Array.isArray(shipmentsList) && shipmentsList.length > 0) {
             setAllShipments(shipmentsList);
           }
@@ -231,13 +227,6 @@ export const App: React.FC = () => {
           isDelivered: activeShipment.status === 'completed',
           deliveryDate: activeShipment.deliveryDate || activeShipment.deliveredAt,
           stages: activeShipment.stages,
-          orderInvoiceUrl: activeShipment.orderInvoiceUrl,
-          orderInvoicePdf: activeShipment.orderInvoicePdf,
-          orderInvoiceFileType: activeShipment.orderInvoiceFileType,
-          orderInvoiceFileName: activeShipment.orderInvoiceFileName,
-          orderInvoiceFileSize: activeShipment.orderInvoiceFileSize,
-          orderInvoiceUploadedAt: activeShipment.orderInvoiceUploadedAt,
-          orderInvoiceNotes: activeShipment.orderInvoiceNotes,
         };
       }
       const freshSub = activeShipment.additionalCustomers?.find(
@@ -290,19 +279,12 @@ export const App: React.FC = () => {
     });
   }, [activeShipment]);
 
-  // Fetch and sync customer shipments whenever customerPhone changes
+  // B4-B Phase 9B (On-Demand): Do NOT auto-fetch customer shipments on app mount.
+  // Shipments are loaded strictly when the customer opens "شحناتي" or explicitly logs in by phone.
   useEffect(() => {
     if (!customerPhone) {
       setCustomerShipments([]);
-      return;
     }
-    const cleanPh = cleanPhoneNumber(customerPhone);
-    if (!cleanPh || cleanPh.length < 5) return;
-    TrackingAPI.getShipmentsByPhone(cleanPh).then((res) => {
-      if (res.success && Array.isArray(res.shipments)) {
-        setCustomerShipments(res.shipments);
-      }
-    }).catch(() => {});
   }, [customerPhone]);
 
   // Real-time Cloud Synchronization via Firebase Firestore (Admin only)
@@ -318,10 +300,11 @@ export const App: React.FC = () => {
         const filtered = mergeShipmentsSafely(localList, cloudShipments, deletedIds);
         LocalStore.saveShipments(filtered);
         setAllShipments(filtered);
+        TrackingAPI.invalidateCustomerShipmentsCache();
 
         const currentCustPhone = customerPhoneRef.current;
-        if (currentCustPhone) {
-          TrackingAPI.getShipmentsByPhone(currentCustPhone)
+        if (currentCustPhone && currentViewRef.current === 'my_shipments') {
+          TrackingAPI.getShipmentsByPhone(currentCustPhone, { force: true, compact: true })
             .then((res) => {
               if (res.success) setCustomerShipments(res.shipments);
             })
@@ -384,8 +367,9 @@ export const App: React.FC = () => {
           .catch(() => {});
 
         // Admin live shipments arrive via the single centralized onSnapshot hub (no redundant syncWithServer poll)
-      } else if (currentPhone) {
-        TrackingAPI.getShipmentsByPhone(currentPhone)
+      } else if (currentPhone && currentViewRef.current === 'my_shipments') {
+        // B4-B Phase 9B: Only refresh customer shipments while the customer is actively on "شحناتي"
+        TrackingAPI.getShipmentsByPhone(currentPhone, { compact: true })
           .then((res) => {
             if (res.success) setCustomerShipments(res.shipments);
           })
@@ -640,52 +624,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [adminUser]);
 
-  // Load invoice for active shipment if available
-  useEffect(() => {
-    if (!activeShipment) {
-      setShipmentInvoice(null);
-      return;
-    }
-
-    let isMounted = true;
-    const fetchInvoice = async () => {
-      try {
-        if (activeShipment.deliveryInvoice) {
-          if (isMounted) setShipmentInvoice(activeShipment.deliveryInvoice);
-          return;
-        }
-        const scopePhone = matchedCustomer?.phone || activeShipment.phone || customerPhone;
-        if (scopePhone) {
-          const scopedInv = await TrackingAPI.getInvoiceByShipmentId(activeShipment.id, scopePhone);
-          if (isMounted) {
-            setShipmentInvoice(scopedInv);
-            return;
-          }
-        }
-        if (adminUser && activeShipment.deliveryInvoiceId) {
-          const inv = await TrackingAPI.getInvoiceById(activeShipment.deliveryInvoiceId);
-          if (inv && isMounted) {
-            setShipmentInvoice(inv);
-            return;
-          }
-        }
-        if (adminUser) {
-          const invs = await TrackingAPI.getInvoicesByTrackingNumber(activeShipment.trackingNumber);
-          if (isMounted) {
-            setShipmentInvoice(invs && invs.length > 0 ? invs[0] : null);
-          }
-        }
-      } catch {
-        if (isMounted) setShipmentInvoice(null);
-      }
-    };
-
-    fetchInvoice();
-    return () => {
-      isMounted = false;
-    };
-  }, [activeShipment, matchedCustomer?.phone, customerPhone, adminUser]);
-
   // Synchronize associated shipments and loyalty balance for the verified customer
   useEffect(() => {
     const phoneToQuery = matchedCustomer?.phone || activeShipment?.phone || customerPhone;
@@ -694,16 +632,13 @@ export const App: React.FC = () => {
       return;
     }
 
-    const cleanPh = cleanPhoneNumber(phoneToQuery);
-    if (!cleanPh || cleanPh.length < 5) return;
-
-    TrackingAPI.getShipmentsByPhone(cleanPh).then((res) => {
-      if (res.success && res.shipments) {
-        const others = res.shipments.filter((s) => s.id !== activeShipment?.id);
-        setAssociatedShipments(others);
-      }
-    }).catch(() => {});
-  }, [activeShipment?.id, activeShipment?.phone, matchedCustomer?.phone, customerPhone]);
+    // B4-B Phase 9B (On-Demand): Populate associated shipments from already-loaded state only (0 extra reads)
+    if (customerShipments.length > 0) {
+      setAssociatedShipments(customerShipments.filter((s) => s.id !== activeShipment?.id));
+    } else {
+      setAssociatedShipments([]);
+    }
+  }, [activeShipment?.id, customerShipments]);
 
   // Secure Shipment Search
   const handleSearch = async (trackingNumber: string, phone: string) => {
@@ -800,7 +735,11 @@ export const App: React.FC = () => {
 
   // Customer logout (الخروج والعودة لواجهة تسجيل الدخول)
   const handleCustomerLogout = () => {
+    if (customerPhone) {
+      TrackingAPI.invalidateCustomerShipmentsCache(customerPhone);
+    }
     setCustomerPhone('');
+    setCustomerShipments([]);
     setActiveShipment(null);
     setMatchedCustomer(null);
     setAssociatedShipments([]);
@@ -935,13 +874,6 @@ export const App: React.FC = () => {
     }).catch(() => {});
   };
 
-  const handleUploadProofSuccess = (updatedShipment: Shipment, invoice?: DeliveryInvoice) => {
-    setActiveShipment(updatedShipment);
-    if (invoice) {
-      setShipmentInvoice(invoice);
-    }
-  };
-
   const handleAdminLogout = () => {
     TrackingAPI.logoutAdmin();
     setAdminUser(null);
@@ -1034,8 +966,8 @@ export const App: React.FC = () => {
             TrackingAPI.getAllShipments().then((list) => {
               if (Array.isArray(list) && list.length > 0) setAllShipments(list);
             }).catch(() => {});
-          } else if (customerPhone) {
-            TrackingAPI.getShipmentsByPhone(customerPhone).then((res) => {
+          } else if (customerPhone && currentView === 'my_shipments') {
+            TrackingAPI.getShipmentsByPhone(customerPhone, { force: true, compact: true }).then((res) => {
               if (res.success) setCustomerShipments(res.shipments);
             }).catch(() => {});
           }
@@ -1224,15 +1156,7 @@ export const App: React.FC = () => {
               onOpenExpediteModal={() => setIsExpediteModalOpen(true)}
             />
 
-            {/* 2. Original Order Purchase Invoice Card (فاتورة الشراء / الطلب) - تظهر حصراً إذا أضيفت أو رُفعت الفاتورة */}
-            {(matchedCustomer?.orderInvoicePdf || matchedCustomer?.orderInvoiceUrl || activeShipment.orderInvoicePdf || activeShipment.orderInvoiceUrl) && (
-              <OrderInvoiceCard
-                shipment={effectiveActiveShipment || activeShipment}
-                matchedCustomer={matchedCustomer}
-              />
-            )}
-
-            {/* 3. Dynamic Progress Section */}
+            {/* 2. Dynamic Progress Section */}
             <ProgressSection
               shipment={effectiveActiveShipment || activeShipment}
               matchedCustomer={matchedCustomer}
@@ -1320,16 +1244,6 @@ export const App: React.FC = () => {
                 </button>
               </div>
             </div>
-
-            {/* 9. Official Delivery Proof Card (وثيقة وفاتورة إثبات التسليم المعتمدة) - تظهر حصراً عند اكتمال التسليم في آخر الصفحة */}
-            <DeliveryProofCard
-              shipment={effectiveActiveShipment || activeShipment}
-              invoice={shipmentInvoice}
-              onOpenInvoiceModal={shipmentInvoice ? () => setIsInvoiceModalOpen(true) : undefined}
-              onOpenUploadModal={adminUser ? () => setIsUploadProofOpen(true) : undefined}
-              isAdmin={!!adminUser}
-              matchedCustomer={matchedCustomer}
-            />
 
           </motion.div>
           )
@@ -1598,40 +1512,6 @@ export const App: React.FC = () => {
         }}
         onLoginSuccess={handleAdminLoginSuccess}
       />
-
-      {/* Delivery Invoice View / Print Modal */}
-      <DeliveryInvoiceModal
-        invoice={shipmentInvoice}
-        isOpen={isInvoiceModalOpen}
-        onClose={() => setIsInvoiceModalOpen(false)}
-        storeName={settings?.storeName}
-        logoUrl={settings?.logoUrl || '/logo.png'}
-      />
-
-      {/* Admin Quick Upload Delivery Proof Modal */}
-      {adminUser && activeShipment && (
-        <UploadDeliveryProofModal
-          isOpen={isUploadProofOpen}
-          onClose={() => setIsUploadProofOpen(false)}
-          shipment={activeShipment}
-          onSuccess={handleUploadProofSuccess}
-          currentUser={adminUser}
-        />
-      )}
-
-      {/* Admin Quick Upload Order Invoice (Purchase Bill) Modal */}
-      {adminUser && activeShipment && (
-        <UploadOrderInvoiceModal
-          isOpen={isUploadOrderInvoiceOpen}
-          onClose={() => setIsUploadOrderInvoiceOpen(false)}
-          shipment={activeShipment}
-          onSuccess={(updated) => {
-            setActiveShipment(updated);
-            setIsUploadOrderInvoiceOpen(false);
-          }}
-          currentUser={adminUser}
-        />
-      )}
 
       {/* Customer Usage & Tracking Guide Modal (دليل استخدام وتتبع الشحنات للعملاء) */}
       <SystemGuideModal

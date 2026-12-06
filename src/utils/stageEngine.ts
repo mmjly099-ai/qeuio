@@ -457,7 +457,6 @@ export function ensureConsolidatedOrders(
     deliveryDate: primaryIsDelivered
       ? primaryOverride?.deliveryDate || shipment.deliveryDate || shipment.deliveredAt
       : undefined,
-    deliveryInvoiceId: shipment.deliveryInvoiceId,
     orderLocation: shipment.orderLocation || shipment.destination,
     shipmentSource: shipment.shipmentSource || shipment.orderWebsite,
     itemsCount: shipment.piecesCount,
@@ -548,7 +547,6 @@ export function ensureConsolidatedOrders(
       stageDurationDays: subDuration,
       isDelivered: isCustDelivered,
       deliveryDate: isCustDelivered ? sub.deliveryDate || sub.updatedAt : undefined,
-      deliveryInvoiceId: sub.deliveryInvoiceId,
       orderLocation: sub.orderLocation || sub.deliveryAddress || shipment.destination,
       shipmentSource: sub.shipmentSource || sub.orderWebsite,
       packageDetails: sub.packageDetails,
