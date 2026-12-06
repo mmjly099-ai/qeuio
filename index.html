@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
+    <script>
+      // Early suppression of benign WebSocket closures in iframe preview environments
+      window.addEventListener('unhandledrejection', function(e) {
+        var r = e && e.reason;
+        var msg = (typeof r === 'string' ? r : (r && r.message) || '') + '';
+        if (msg.indexOf('WebSocket') !== -1 || msg.indexOf('websocket') !== -1) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      });
+      window.addEventListener('error', function(e) {
+        var msg = (e && e.message) || '';
+        if (msg.indexOf('WebSocket') !== -1 || msg.indexOf('websocket') !== -1) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      });
+    </script>
+    <title>Darp - نظام تتبع الشحنات</title>
+    <meta name="description" content="منصة احترافية متكاملة لتتبع الشحنات وإدارة خطوط النقل والمراحل اللوجستية لنظام Darp" />
+    <meta property="og:title" content="Darp - نظام تتبع الشحنات" />
+    <meta property="og:description" content="منصة احترافية متكاملة لتتبع الشحنات وإدارة خطوط النقل والمراحل اللوجستية لنظام Darp" />
+    <meta property="og:image" content="/logo.png" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:image" content="/logo.png" />
+    
+    <!-- PWA & Mobile Web App Capabilities (Android, Apple, Windows) -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#1A3668" />
+    <meta name="format-detection" content="telephone=no" />
+
+    <!-- Android & Chrome Capabilities -->
+    <meta name="mobile-web-app-capable" content="yes" />
+
+    <!-- Apple iOS / iPadOS / macOS Safari Capabilities -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Darp" />
+    <meta name="apple-touch-fullscreen" content="yes" />
+
+    <!-- Microsoft Windows / Edge Capabilities -->
+    <meta name="application-name" content="Darp" />
+    <meta name="msapplication-TileColor" content="#1A3668" />
+    <meta name="msapplication-TileImage" content="/pwa-192x192.png" />
+    <meta name="msapplication-tap-highlight" content="no" />
+    <meta name="msapplication-navbutton-color" content="#1A3668" />
+
+    <!-- App Icons for All Platforms -->
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64x64.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    
+    <!-- Preload Logo for Instant 0ms Rendering -->
+    <link rel="preload" as="image" href="/logo.png" type="image/png" fetchpriority="high" />
+    
+    <!-- Preconnect and Google Fonts (Non-blocking with instant system fallback) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&family=Tajawal:wght@400;700&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&family=Tajawal:wght@400;700&display=swap" />
+    </noscript>
+  </head>
+  <body class="bg-[#F3F4F6] dark:bg-[#0B132B] text-[#1A3668] dark:text-[#F3F4F6] antialiased selection:bg-[#C5A059] selection:text-[#1A3668] transition-colors duration-200">
+    <div id="root">
+      <!-- Calm & Eye-Friendly Luxury Splash Screen -->
+      <div style="min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: radial-gradient(circle at center, #16264c 0%, #0c1730 100%); color: #ffffff; padding: 24px; text-align: center; font-family: system-ui, -apple-system, sans-serif; direction: rtl;">
+        <div style="animation: gentleBreathe 2.4s ease-in-out infinite; margin-bottom: 14px;">
+          <img src="/logo.png" alt="Darp" width="76" height="76" loading="eager" decoding="async" style="width: 76px; height: 76px; border-radius: 20px; object-fit: cover; border: 2px solid #C5A059; box-shadow: 0 10px 30px rgba(0,0,0,0.4), 0 0 20px rgba(197,160,89,0.15);" />
+        </div>
+        <h1 style="font-size: 21px; font-weight: 900; color: #E6C275; margin: 0 0 6px 0; letter-spacing: 0.5px;">Darp</h1>
+        <p style="font-size: 13px; color: #94a3b8; margin: 0 0 18px 0; font-weight: 500;">نظام تتبع الشحنات اللوجستي المحدث</p>
+        <div style="width: 120px; height: 3px; background: rgba(197, 160, 89, 0.18); border-radius: 9999px; overflow: hidden; position: relative;">
+          <div style="position: absolute; top: 0; bottom: 0; width: 50%; background: linear-gradient(90deg, transparent, #C5A059, #E6C275, transparent); border-radius: 9999px; animation: calmFlow 1.8s ease-in-out infinite;"></div>
+        </div>
+        <style>
+          @keyframes gentleBreathe {
+            0%, 100% { transform: scale(1); opacity: 0.95; }
+            50% { transform: scale(1.025); opacity: 1; }
+          }
+          @keyframes calmFlow {
+            0% { transform: translateX(120%); }
+            100% { transform: translateX(-120%); }
+          }
+        </style>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

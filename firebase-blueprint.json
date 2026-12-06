@@ -1,0 +1,293 @@
+{
+  "entities": {
+    "Shipment": {
+      "title": "Shipment",
+      "description": "Master logistics shipment containing isolated normalized customer orders and unified 8-stage timeline",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackingNumber": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "phone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "origin": { "type": "string", "maxLength": 500 },
+        "destination": { "type": "string", "maxLength": 500 },
+        "currentStage": { "type": "string", "maxLength": 500 },
+        "currentStageNumber": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "current", "pending", "delayed", "paused"] },
+        "controlMode": { "type": "string", "enum": ["automatic", "manual", "paused"] },
+        "stageStartedAt": { "type": "string", "maxLength": 64 },
+        "stageEstimatedAt": { "type": "string", "maxLength": 64 },
+        "stageDurationDays": { "type": "number" },
+        "consolidatedSyncStatus": { "type": "string", "enum": ["synced", "partial", "out_of_sync"] },
+        "primaryOrderOverride": { "type": "object", "description": "Isolated exceptional override for primary customer order when updated individually" },
+        "orders": { "type": "array", "description": "Independent normalized ShipmentOrder records bounded per consolidated shipment" },
+        "additionalCustomers": { "type": "array", "description": "Co-customers linked inside the consolidated shipment" },
+        "stages": { "type": "array", "description": "Unified 8-stage timeline array" },
+        "notes": { "type": "string", "maxLength": 5000 },
+        "silentNotifications": { "type": "boolean" },
+        "isExpedited": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "trackingNumber", "customerName", "phone", "currentStageNumber", "status"]
+    },
+    "ShipmentNotification": {
+      "title": "ShipmentNotification",
+      "description": "Strictly customer-scoped notification with delivery status tracking and idempotency key",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shipmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "trackingNumber": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "type": { "type": "string", "enum": ["stage_change", "delay", "completed", "delivery", "admin_note", "expedited", "system"] },
+        "notificationKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "targetCustomerId": { "type": "string", "maxLength": 128 },
+        "targetCustomerPhone": { "type": "string", "maxLength": 32 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "stageNumber": { "type": "number" },
+        "deliveryStatus": { "type": "string", "enum": ["sent", "failed", "pending"] },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "retryCount": { "type": "number" },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "shipmentId", "title", "message", "type", "notificationKey", "deliveryStatus", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative audit log tracking consolidated shipment and security events",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetType": { "type": "string", "enum": ["shipment", "invoice", "customer", "settings"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "performedBy": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "timestamp": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["id", "action", "targetType", "targetId", "performedBy", "details", "timestamp"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "General store settings, stage duration defaults, and deleted tombstone registry",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string", "maxLength": 120 },
+        "storeTagline": { "type": "string", "maxLength": 240 },
+        "whatsappNumber": { "type": "string", "maxLength": 32 },
+        "shippingManagerPhone": { "type": "string", "maxLength": 32 },
+        "notificationsEnabled": { "type": "boolean" },
+        "requirePhoneVerification": { "type": "boolean" },
+        "enableAutoTransition": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer directory record with contact PII and loyalty balance summary",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "phone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 300 },
+        "orderLocation": { "type": "string", "maxLength": 200 },
+        "shipmentSource": { "type": "string", "maxLength": 100 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "lastShipment": { "type": "string", "maxLength": 64 },
+        "totalShipments": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "totalRemaining": { "type": "number" }
+      },
+      "required": ["id", "name", "phone"]
+    },
+    "DeliveryInvoice": {
+      "title": "DeliveryInvoice",
+      "description": "Signed delivery invoice and proof of delivery record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deliveryInvoiceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shipmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "trackingNumber": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "customerPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "remainingAmount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "shipmentId", "customerId", "orderId", "trackingNumber", "customerName", "customerPhone"]
+    },
+    "PointsLedgerEntry": {
+      "title": "PointsLedgerEntry",
+      "description": "Customer loyalty points transaction entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "type": { "type": "string", "maxLength": 64 },
+        "points": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "pending", "redeemed", "cancelled", "expired"] },
+        "description": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "customerId", "customerPhone", "type", "points", "status", "createdAt"]
+    },
+    "LoyaltyReward": {
+      "title": "LoyaltyReward",
+      "description": "Configurable loyalty catalog reward",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "pointsCost": { "type": "number" },
+        "discountValue": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "title", "pointsCost", "isActive", "createdAt"]
+    },
+    "RewardRedemption": {
+      "title": "RewardRedemption",
+      "description": "Redeemed reward voucher tied to a customer",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rewardId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "voucherCode": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "pointsSpent": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "used", "expired"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "rewardId", "customerId", "customerPhone", "voucherCode", "pointsSpent", "status", "createdAt"]
+    },
+    "CustomerReferral": {
+      "title": "CustomerReferral",
+      "description": "Referral link tracking between inviter and invitee",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerCustomerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referrerPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "referrerCode": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "referredPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["registered", "first_order_delivered", "rewarded"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "referrerCustomerId", "referrerPhone", "referrerCode", "referredPhone", "status", "createdAt"]
+    },
+    "LoyaltySettings": {
+      "title": "LoyaltySettings",
+      "description": "Store loyalty program configuration",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "programName": { "type": "string", "maxLength": 120 },
+        "programTagline": { "type": "string", "maxLength": 240 },
+        "pointsPerDelivery": { "type": "number" },
+        "pointsForFirstOrder": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "PublicTrackingRecord": {
+      "title": "PublicTrackingRecord",
+      "description": "SHA-256 keyed single-customer sanitized shipment record with zero sibling PII",
+      "type": "object",
+      "properties": {
+        "lookupId": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shipmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "trackingNumber": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "isPublicLookup": { "type": "boolean" },
+        "shipment": { "type": "object" },
+        "matchedCustomer": { "type": "object" },
+        "matchedOrder": { "type": "object" },
+        "events": { "type": "array" },
+        "notifications": { "type": "array" },
+        "updatedAt": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["lookupId", "shipmentId", "trackingNumber", "isPublicLookup", "shipment", "matchedCustomer", "updatedAt"]
+    },
+    "PublicPhoneTrackingRecord": {
+      "title": "PublicPhoneTrackingRecord",
+      "description": "SHA-256 phone-keyed customer-scoped list of sanitized shipments",
+      "type": "object",
+      "properties": {
+        "phoneKey": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isPublicLookup": { "type": "boolean" },
+        "shipments": { "type": "array" },
+        "updatedAt": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["phoneKey", "isPublicLookup", "shipments", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/shipments/{shipmentId}": {
+      "schema": "Shipment",
+      "description": "Master shipments with normalized consolidated orders array (Admin-only direct Firestore access)"
+    },
+    "/public_tracking/{lookupId}": {
+      "schema": "PublicTrackingRecord",
+      "description": "Exact-get only sanitized single-customer lookup records keyed by SHA-256(tracking + phone)"
+    },
+    "/public_phone_tracking/{phoneKey}": {
+      "schema": "PublicPhoneTrackingRecord",
+      "description": "Exact-get only sanitized customer-owned shipment list keyed by SHA-256(phone)"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "ShipmentNotification",
+      "description": "Customer-scoped notifications with delivery status tracking and idempotency keys"
+    },
+    "/audit_logs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Immutable audit trail for admin operations"
+    },
+    "/settings/{settingId}": {
+      "schema": "StoreSettings",
+      "description": "Store public configuration and admin tombstones"
+    },
+    "/customers/{customerId}": {
+      "schema": "Customer",
+      "description": "Customer PII directory strictly isolated to authenticated admins or the owning verified user"
+    },
+    "/invoices/{invoiceId}": {
+      "schema": "DeliveryInvoice",
+      "description": "Delivery invoices and proofs strictly isolated to admins or owning customer"
+    },
+    "/points_ledger/{entryId}": {
+      "schema": "PointsLedgerEntry",
+      "description": "Loyalty points ledger"
+    },
+    "/rewards/{rewardId}": {
+      "schema": "LoyaltyReward",
+      "description": "Active loyalty rewards catalog"
+    },
+    "/redemptions/{redemptionId}": {
+      "schema": "RewardRedemption",
+      "description": "Customer reward redemptions"
+    },
+    "/referrals/{referralId}": {
+      "schema": "CustomerReferral",
+      "description": "Customer referral tracking"
+    },
+    "/loyalty_settings/{settingId}": {
+      "schema": "LoyaltySettings",
+      "description": "Loyalty program configuration"
+    }
+  }
+}

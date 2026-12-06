@@ -1,0 +1,342 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==========================================
+    // Hardened Global Helper Primitives
+    // ==========================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'mmjly099@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(ownerUid) {
+      return isSignedIn() && request.auth.uid == ownerUid;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStatus(status) {
+      return status in ['completed', 'current', 'pending', 'delayed', 'paused'];
+    }
+
+    // ==========================================
+    // Validation Blueprints
+    // ==========================================
+    function isValidShipment(data) {
+      return data.keys().hasAll(['id', 'trackingNumber', 'customerName', 'phone', 'currentStageNumber', 'status']) &&
+        isValidId(data.id) &&
+        isValidString(data.trackingNumber, 2, 64) &&
+        isValidString(data.customerName, 1, 160) &&
+        isValidString(data.phone, 4, 32) &&
+        data.currentStageNumber is number &&
+        data.currentStageNumber >= 1 &&
+        data.currentStageNumber <= 8 &&
+        isValidStatus(data.status) &&
+        (!('customerId' in data) || data.customerId == null || isValidString(data.customerId, 1, 128)) &&
+        (!('origin' in data) || data.origin == null || isValidString(data.origin, 0, 500)) &&
+        (!('destination' in data) || data.destination == null || isValidString(data.destination, 0, 500)) &&
+        (!('currentStage' in data) || data.currentStage == null || isValidString(data.currentStage, 0, 500)) &&
+        (!('notes' in data) || data.notes == null || isValidString(data.notes, 0, 5000)) &&
+        (!('consolidatedSyncStatus' in data) || data.consolidatedSyncStatus == null || data.consolidatedSyncStatus in ['synced', 'partial', 'out_of_sync']) &&
+        (!('primaryOrderOverride' in data) || data.primaryOrderOverride == null || data.primaryOrderOverride is map) &&
+        (!('orders' in data) || (data.orders is list && data.orders.size() <= 100 && (data.orders.size() == 0 || data.orders[0] is map))) &&
+        (!('additionalCustomers' in data) || (data.additionalCustomers is list && data.additionalCustomers.size() <= 100 && (data.additionalCustomers.size() == 0 || data.additionalCustomers[0] is map))) &&
+        (!('stages' in data) || (data.stages is list && data.stages.size() <= 12 && (data.stages.size() == 0 || data.stages[0] is map)));
+    }
+
+    function isValidPublicTracking(data) {
+      return data.keys().hasAll(['lookupId', 'shipmentId', 'trackingNumber', 'isPublicLookup', 'shipment', 'matchedCustomer', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'lookupId', 'shipmentId', 'trackingNumber', 'isPublicLookup',
+          'shipment', 'matchedCustomer', 'matchedOrder', 'events', 'notifications', 'updatedAt'
+        ]) &&
+        isValidId(data.lookupId) &&
+        isValidString(data.shipmentId, 1, 128) &&
+        isValidString(data.trackingNumber, 2, 64) &&
+        data.isPublicLookup == true &&
+        data.shipment is map &&
+        !('additionalCustomers' in data.shipment) &&
+        !('notes' in data.shipment) &&
+        (!('orders' in data.shipment) || (data.shipment.orders is list && data.shipment.orders.size() <= 1)) &&
+        data.matchedCustomer is map &&
+        (!('matchedOrder' in data) || data.matchedOrder == null || data.matchedOrder is map) &&
+        (!('events' in data) || (data.events is list && data.events.size() <= 100)) &&
+        (!('notifications' in data) || (data.notifications is list && data.notifications.size() <= 100)) &&
+        isValidString(data.updatedAt, 1, 64);
+    }
+
+    function isValidPublicPhoneTracking(data) {
+      return data.keys().hasAll(['phoneKey', 'isPublicLookup', 'shipments', 'updatedAt']) &&
+        data.keys().hasOnly(['phoneKey', 'isPublicLookup', 'shipments', 'updatedAt']) &&
+        isValidId(data.phoneKey) &&
+        data.isPublicLookup == true &&
+        data.shipments is list &&
+        data.shipments.size() <= 100 &&
+        (data.shipments.size() == 0 || data.shipments[0] is map) &&
+        isValidString(data.updatedAt, 1, 64);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'shipmentId', 'title', 'message', 'type', 'notificationKey', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'shipmentId', 'trackingNumber', 'title', 'message', 'type',
+          'createdAt', 'isRead', 'notificationKey', 'targetCustomerId',
+          'targetCustomerPhone', 'orderId', 'orderNumber', 'stageNumber',
+          'deliveryStatus', 'sentAt', 'errorMessage', 'retryCount'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.shipmentId, 1, 128) &&
+        isValidString(data.title, 1, 200) &&
+        isValidString(data.message, 1, 1000) &&
+        data.type in ['stage_change', 'delay', 'completed', 'delivery', 'admin_note', 'expedited', 'system'] &&
+        isValidString(data.notificationKey, 1, 160) &&
+        isValidString(data.createdAt, 1, 64) &&
+        (!('deliveryStatus' in data) || data.deliveryStatus in ['sent', 'failed', 'pending']) &&
+        (!('targetCustomerId' in data) || data.targetCustomerId == null || isValidString(data.targetCustomerId, 1, 128)) &&
+        (!('orderId' in data) || data.orderId == null || isValidString(data.orderId, 1, 128)) &&
+        (!('orderNumber' in data) || data.orderNumber == null || isValidString(data.orderNumber, 1, 64)) &&
+        (!('targetCustomerPhone' in data) || data.targetCustomerPhone == null || isValidString(data.targetCustomerPhone, 1, 32));
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'action', 'targetType', 'targetId', 'performedBy', 'details', 'timestamp']) &&
+        data.keys().hasOnly(['id', 'action', 'targetType', 'targetId', 'performedBy', 'details', 'timestamp']) &&
+        isValidId(data.id) &&
+        isValidString(data.action, 1, 80) &&
+        data.targetType in ['shipment', 'invoice', 'customer', 'settings'] &&
+        isValidString(data.targetId, 1, 128) &&
+        isValidString(data.performedBy, 1, 160) &&
+        isValidString(data.details, 1, 1000) &&
+        isValidString(data.timestamp, 1, 64);
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['id', 'name', 'phone']) &&
+        isValidId(data.id) &&
+        isValidString(data.name, 1, 160) &&
+        isValidString(data.phone, 4, 32) &&
+        (!('address' in data) || data.address == null || isValidString(data.address, 0, 300)) &&
+        (!('orderLocation' in data) || data.orderLocation == null || isValidString(data.orderLocation, 0, 200)) &&
+        (!('notes' in data) || data.notes == null || isValidString(data.notes, 0, 1000));
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['id', 'shipmentId', 'customerId', 'orderId', 'trackingNumber', 'customerName', 'customerPhone']) &&
+        isValidId(data.id) &&
+        isValidString(data.shipmentId, 1, 128) &&
+        isValidString(data.customerId, 1, 128) &&
+        isValidString(data.orderId, 1, 128) &&
+        isValidString(data.trackingNumber, 2, 64) &&
+        isValidString(data.customerName, 1, 160) &&
+        isValidString(data.customerPhone, 4, 32);
+    }
+
+    function isValidSettings(data) {
+      return (!('storeName' in data) || isValidString(data.storeName, 0, 120)) &&
+        (!('storeTagline' in data) || isValidString(data.storeTagline, 0, 240)) &&
+        (!('announcement' in data) || data.announcement == null || isValidString(data.announcement, 0, 1000)) &&
+        (!('deletedIds' in data) || (data.deletedIds is list && data.deletedIds.size() <= 500 && (data.deletedIds.size() == 0 || data.deletedIds[0] is string)));
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll(['id', 'customerId', 'customerPhone', 'type', 'points', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidString(data.customerId, 1, 128) &&
+        isValidString(data.customerPhone, 4, 32) &&
+        isValidString(data.type, 1, 64) &&
+        data.points is number &&
+        data.status in ['available', 'pending', 'redeemed', 'cancelled', 'expired'] &&
+        isValidString(data.createdAt, 1, 64);
+    }
+
+    function isValidReward(data) {
+      return data.keys().hasAll(['id', 'title', 'pointsCost', 'isActive', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidString(data.title, 1, 160) &&
+        data.pointsCost is number &&
+        data.pointsCost >= 0 &&
+        data.isActive is bool &&
+        isValidString(data.createdAt, 1, 64);
+    }
+
+    function isValidRedemption(data) {
+      return data.keys().hasAll(['id', 'rewardId', 'customerId', 'customerPhone', 'voucherCode', 'pointsSpent', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidString(data.rewardId, 1, 128) &&
+        isValidString(data.customerId, 1, 128) &&
+        isValidString(data.customerPhone, 4, 32) &&
+        isValidString(data.voucherCode, 2, 64) &&
+        data.pointsSpent is number &&
+        data.status in ['active', 'used', 'expired'] &&
+        isValidString(data.createdAt, 1, 64);
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll(['id', 'referrerCustomerId', 'referrerPhone', 'referrerCode', 'referredPhone', 'status', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidString(data.referrerCustomerId, 1, 128) &&
+        isValidString(data.referrerPhone, 4, 32) &&
+        isValidString(data.referrerCode, 2, 64) &&
+        isValidString(data.referredPhone, 4, 32) &&
+        data.status in ['registered', 'first_order_delivered', 'rewarded'] &&
+        isValidString(data.createdAt, 1, 64);
+    }
+
+    // ==========================================
+    // Collection Rules
+    // ==========================================
+
+    // Admin registry (read-only by admins)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isOwner(adminId);
+      allow list, create, update, delete: if false;
+    }
+
+    // Shipments contain customer names, phones & sibling records -> strictly Admin-only in Firestore
+    // (Customers receive strictly sanitized single-order views via /api/track or /public_tracking)
+    match /shipments/{shipmentId} {
+      allow get: if isValidId(shipmentId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(shipmentId) && isAdmin() && isValidShipment(incoming());
+      allow update: if isValidId(shipmentId) && isAdmin() && isValidShipment(incoming()) &&
+        incoming().id == existing().id;
+      allow delete: if isValidId(shipmentId) && isAdmin();
+    }
+
+    // Exact-get only sanitized single-customer lookup records (SHA-256 keyed, zero sibling PII)
+    match /public_tracking/{lookupId} {
+      allow get: if isValidId(lookupId) && (isAdmin() || resource == null || existing().isPublicLookup == true);
+      allow list: if isAdmin();
+      allow create: if isValidId(lookupId) && isAdmin() && isValidPublicTracking(incoming()) && incoming().lookupId == lookupId;
+      allow update: if isValidId(lookupId) && isAdmin() && isValidPublicTracking(incoming()) && incoming().lookupId == lookupId;
+      allow delete: if isValidId(lookupId) && isAdmin();
+    }
+
+    // Exact-get only sanitized customer-owned shipment list (SHA-256 phone-keyed, zero sibling PII)
+    match /public_phone_tracking/{phoneKey} {
+      allow get: if isValidId(phoneKey) && (isAdmin() || resource == null || existing().isPublicLookup == true);
+      allow list: if isAdmin();
+      allow create: if isValidId(phoneKey) && isAdmin() && isValidPublicPhoneTracking(incoming()) && incoming().phoneKey == phoneKey;
+      allow update: if isValidId(phoneKey) && isAdmin() && isValidPublicPhoneTracking(incoming()) && incoming().phoneKey == phoneKey;
+      allow delete: if isValidId(phoneKey) && isAdmin();
+    }
+
+    // Notifications: isolated per customerId or Admin
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().targetCustomerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.targetCustomerId == request.auth.uid);
+      allow create: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow update: if isValidId(notificationId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (isSignedIn() && existing().targetCustomerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']))
+      );
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // Immutable audit logs
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // Store settings & tombstones
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'store_config' || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming());
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Customers PII directory
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && (isAdmin() || isOwner(customerId));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.id == request.auth.uid);
+      allow create: if isValidId(customerId) && isAdmin() && isValidCustomer(incoming());
+      allow update: if isValidId(customerId) && isAdmin() && isValidCustomer(incoming()) && incoming().id == existing().id;
+      allow delete: if isValidId(customerId) && isAdmin();
+    }
+
+    // Delivery invoices & proofs
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && (isAdmin() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(invoiceId) && isAdmin() && isValidInvoice(incoming());
+      allow update: if isValidId(invoiceId) && isAdmin() && isValidInvoice(incoming()) && incoming().id == existing().id;
+      allow delete: if isValidId(invoiceId) && isAdmin();
+    }
+
+    // Loyalty Points Ledger
+    match /points_ledger/{entryId} {
+      allow get: if isValidId(entryId) && (isAdmin() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(entryId) && isAdmin() && isValidLedgerEntry(incoming());
+      allow update: if isValidId(entryId) && isAdmin() && isValidLedgerEntry(incoming()) && incoming().id == existing().id;
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    // Loyalty Rewards catalog (safe public read when active)
+    match /rewards/{rewardId} {
+      allow get: if isValidId(rewardId) && (isAdmin() || existing().isActive == true);
+      allow list: if isAdmin() || resource.data.isActive == true;
+      allow create, update: if isValidId(rewardId) && isAdmin() && isValidReward(incoming());
+      allow delete: if isValidId(rewardId) && isAdmin();
+    }
+
+    // Reward Redemptions
+    match /redemptions/{redemptionId} {
+      allow get: if isValidId(redemptionId) && (isAdmin() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create, update: if isValidId(redemptionId) && isAdmin() && isValidRedemption(incoming());
+      allow delete: if isValidId(redemptionId) && isAdmin();
+    }
+
+    // Customer Referrals
+    match /referrals/{referralId} {
+      allow get: if isValidId(referralId) && (isAdmin() || (isSignedIn() && existing().referrerCustomerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.referrerCustomerId == request.auth.uid);
+      allow create, update: if isValidId(referralId) && isAdmin() && isValidReferral(incoming());
+      allow delete: if isValidId(referralId) && isAdmin();
+    }
+
+    // Loyalty Settings
+    match /loyalty_settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'loyalty_config' || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(settingId) && isAdmin();
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Connection test doc
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+  }
+}

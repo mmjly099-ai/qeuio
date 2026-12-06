@@ -1,0 +1,6 @@
+{
+  "name": "TOP STORE - نظام تتبع الشحنات",
+  "description": "منصة احترافية متكاملة لتتبع الشحنات وإدارة خطوط النقل والمراحل اللوجستية لمتجر TOP STORE",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

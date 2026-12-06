@@ -1,0 +1,227 @@
+{
+  "createdAt": "2026-12-05T19:58:20.805Z",
+  "batch": "batch1-backup-and-audit",
+  "firestoreBackupStatus": "HALTED_INCOMPLETE_AUTH_REQUIRED",
+  "firestoreProbe": [
+    {
+      "target": "settings/store_config",
+      "http": 200,
+      "status": "READABLE"
+    },
+    {
+      "target": "settings/tombstones",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "loyalty_settings/loyalty_config",
+      "http": 200,
+      "status": "READABLE"
+    },
+    {
+      "target": "rewards (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "shipments (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "public_tracking (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "public_phone_tracking (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "customers (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "invoices (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "notifications (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "audit_logs (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "points_ledger (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "redemptions (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "referrals (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    },
+    {
+      "target": "admins (list)",
+      "http": 403,
+      "status": "BLOCKED_403"
+    }
+  ],
+  "postgresBackup": {
+    "file": "backups/batch1-postgres-2026-12-05.json",
+    "bytes": 1604210,
+    "sha256": "8acf584722de4c21b1474999a4c60cf0a7f154bea7e3f8fbd1037dabf267e032",
+    "counts": {
+      "shipments": 38,
+      "shipment_events": 74,
+      "customers": 56,
+      "app_state": 11,
+      "users": 0
+    },
+    "shipmentIds": [
+      "ship-001",
+      "ship-002",
+      "ship-003",
+      "ship-004",
+      "ship-005",
+      "ship-006",
+      "ship-1788386507475",
+      "ship-1788387218414",
+      "ship-1788387406593",
+      "ship-1788893809579",
+      "ship-1789418047577",
+      "ship-1789418659294",
+      "ship-1790685741717",
+      "ship-1790967960611",
+      "ship-1790972407500",
+      "ship-1790977689413",
+      "ship-1791146176192",
+      "ship-1791395391829",
+      "ship-1792691406833",
+      "ship-1792691797739",
+      "ship-1792692403953",
+      "ship-1792705930309",
+      "ship-1792708863690",
+      "ship-1792709936377",
+      "ship-1792710746723",
+      "ship-1792776603980",
+      "ship-1793885784612",
+      "ship-1794260184619",
+      "ship-1794935136275",
+      "ship-1796156512417",
+      "ship-1796156752686",
+      "ship-1796322200496",
+      "ship-1796327139266",
+      "ship-1796406975775",
+      "ship-auto-test-2026",
+      "ship-consolidated-8801",
+      "ship-test-0904",
+      "ship-vercel-ro-test"
+    ],
+    "customerIds": [
+      "cust-000001",
+      "cust-001",
+      "cust-002",
+      "cust-003",
+      "cust-1788387218415",
+      "cust-1789418047578",
+      "cust-1790972407500",
+      "cust-1790977689413",
+      "cust-1791146176192",
+      "cust-1791395391830",
+      "cust-1792691406833",
+      "cust-1792691797739",
+      "cust-1792692403954",
+      "cust-1792705930309",
+      "cust-1792708863691",
+      "cust-1792709936377",
+      "cust-1792710746724",
+      "cust-1792776603981",
+      "cust-1793885784613",
+      "cust-1794260184620",
+      "cust-1794935136275",
+      "cust-1796156512418",
+      "cust-1796156752686",
+      "cust-1796322200497",
+      "cust-1796327139266",
+      "cust-1796406975776",
+      "cust-888999",
+      "cust-auto-001",
+      "cust-consol-8801",
+      "cust-sub-1792791158907",
+      "cust-sub-1792791512717",
+      "cust-sub-1792939091592",
+      "cust-sub-1793190157223",
+      "cust-sub-1793320734024",
+      "cust-sub-1793885975485",
+      "cust-sub-1793886036912",
+      "cust-sub-1793886147979",
+      "cust-sub-1793886273219",
+      "cust-sub-1793886345958",
+      "cust-sub-1793886475399",
+      "cust-sub-1793887116669",
+      "cust-sub-1794260352406",
+      "cust-sub-1794519241364",
+      "cust-sub-1794519336344",
+      "cust-sub-1794519486459",
+      "cust-sub-1794519615338",
+      "cust-sub-1794519763160",
+      "cust-sub-1794689181632",
+      "cust-sub-1794689375300",
+      "cust-sub-1795456827466",
+      "cust-sub-1795456946049",
+      "cust-sub-8801-1",
+      "cust-sub-8801-2",
+      "cust-sub-8801-3",
+      "cust-test-001",
+      "cust-v-1"
+    ],
+    "appStateKeys": [
+      "agents",
+      "auditLogs",
+      "deletedShipmentIds",
+      "invoices",
+      "loyaltySettings",
+      "notifications",
+      "pointsLedger",
+      "redemptions",
+      "referrals",
+      "rewards",
+      "settings"
+    ]
+  },
+  "storeJsonBackup": {
+    "file": "backups/batch1-store-json-2026-12-05.json",
+    "bytes": 1792731,
+    "sha256": "6b0450509d5144a8940bcd49ac6f96f4bdad57c16091385ccf359872874a495a",
+    "counts": {
+      "shipments": 38,
+      "customers": 38,
+      "events": 72,
+      "notifications": 70,
+      "invoices": 1,
+      "deletedShipmentIds": 0
+    }
+  },
+  "isolatedRestoreVerification": {
+    "pgSha256Match": true,
+    "storeSha256Match": true,
+    "pgParsedShipmentCount": 38,
+    "storeParsedShipmentCount": 38,
+    "orphanEvents": 0,
+    "missingCoreFields": 0,
+    "passed": true
+  }
+}
