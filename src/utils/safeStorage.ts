@@ -13,7 +13,6 @@ export const PROTECTED_STORAGE_KEYS = Object.freeze(
     'darp_shipment_sync_states_v1',
     'darp_migration_backup_v1',
     'topstore_admin_auth_v1',
-    'topstore_admin_credentials_v1',
     'topstore_deleted_shipment_ids_v1',
     'topstore_deleted_notification_ids_v1',
   ])

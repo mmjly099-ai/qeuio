@@ -12,7 +12,12 @@ import {
   INITIAL_DEMO_REDEMPTIONS,
   INITIAL_DEMO_REFERRALS,
 } from '../src/data/initialData';
-import { DEFAULT_LOYALTY_SETTINGS, INITIAL_DEMO_REWARDS } from '../src/utils/loyaltyEngine';
+import {
+  DEFAULT_LOYALTY_SETTINGS,
+  INITIAL_DEMO_REWARDS,
+  computeCustomerPointsFromLedger,
+  generateRewardVoucherCode,
+} from '../src/utils/loyaltyEngine';
 import {
   evaluateShipmentStatus,
   evaluateAllShipments,
@@ -54,8 +59,13 @@ import {
   CustomerReferral,
   LoyaltySettings,
 } from '../src/types';
+import {
+  evaluateRedemptionTransaction,
+} from '../src/services/firestoreConcurrency';
+import type { ServerAuthConfigRecord } from './authSecurity';
+import { hydrateRateLimitBuckets } from './rateLimiter';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
-import { loadSnapshotFromPg, syncFullStateToPg } from '../src/db/repository.ts';
+import { loadSnapshotFromPg, syncFullStateToPg, saveAppStateEntry } from '../src/db/repository.ts';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'store.json');
@@ -158,6 +168,7 @@ export class ServerDatabase {
   private pgHydrated = false;
   private pgHydratingPromise: Promise<void> | null = null;
   private pgSyncChain: Promise<void> = Promise.resolve();
+  private pgServerAuthConfig: ServerAuthConfigRecord | null = null;
 
   constructor(customDbPath?: string) {
     this.allowCloudSql = !customDbPath;
@@ -220,6 +231,12 @@ export class ServerDatabase {
           if (st.loyaltySettings) this.data.loyaltySettings = st.loyaltySettings;
           if (Array.isArray(st.deletedShipmentIds)) {
             this.data.deletedShipmentIds = st.deletedShipmentIds;
+          }
+          if (st.server_auth_config && typeof st.server_auth_config === 'object') {
+            this.pgServerAuthConfig = st.server_auth_config as ServerAuthConfigRecord;
+          }
+          if (st.rate_limit_buckets && typeof st.rate_limit_buckets === 'object') {
+            hydrateRateLimitBuckets(st.rate_limit_buckets);
           }
         } else {
           // First run on an empty PostgreSQL database: seed existing store data once.
@@ -2472,6 +2489,124 @@ export class ServerDatabase {
     };
     this.saveData();
     return this.data.loyaltySettings;
+  }
+
+  public getDataDir(): string {
+    return this.dataDir;
+  }
+
+  public getPgServerAuthConfig(): ServerAuthConfigRecord | null {
+    return this.pgServerAuthConfig;
+  }
+
+  public persistServerAuthConfigToPg(record: ServerAuthConfigRecord): void {
+    this.pgServerAuthConfig = record;
+    if (this.allowCloudSql && isCloudSqlConfigured()) {
+      saveAppStateEntry('server_auth_config', record).catch(() => {});
+    }
+  }
+
+  public persistRateBucketsToPg(buckets: Record<string, number[]>): void {
+    if (this.allowCloudSql && isCloudSqlConfigured()) {
+      saveAppStateEntry('rate_limit_buckets', buckets).catch(() => {});
+    }
+  }
+
+  public findCustomerByIdOrPhone(idOrPhone: string): Customer | undefined {
+    const clean = cleanPhoneNumber(idOrPhone);
+    return this.data.customers.find((c) => {
+      if (c.id === idOrPhone) return true;
+      if (clean && c.phone && isPhoneMatching(c.phone, clean)) return true;
+      return false;
+    });
+  }
+
+  public doesCustomerMatchTarget(
+    verifiedScope: { phoneClean: string; customerId?: string },
+    target?: string
+  ): boolean {
+    if (!target) return true;
+    const targetClean = cleanPhoneNumber(target);
+    if (targetClean && isPhoneMatching(targetClean, verifiedScope.phoneClean)) {
+      return true;
+    }
+    if (verifiedScope.customerId && target === verifiedScope.customerId) {
+      return true;
+    }
+    const cust = this.findCustomerByIdOrPhone(target);
+    if (!cust) return false;
+    if (cust.phone && isPhoneMatching(cust.phone, verifiedScope.phoneClean)) return true;
+    if (verifiedScope.customerId && cust.id === verifiedScope.customerId) return true;
+    return false;
+  }
+
+  public redeemRewardAtomic(params: {
+    customerIdOrPhone: string;
+    rewardId: string;
+    requestedByAdmin?: boolean;
+  }): { success: boolean; statusCode: number; redemption?: RewardRedemption; error?: string } {
+    const rewards = this.getRewards();
+    const reward = rewards.find((r) => r.id === params.rewardId);
+    if (!reward) {
+      return { success: false, statusCode: 404, error: 'المكافأة المطلوبة غير موجودة' };
+    }
+    if (!reward.isActive) {
+      return { success: false, statusCode: 400, error: 'هذه المكافأة غير نشطة حالياً' };
+    }
+
+    const customer = this.findCustomerByIdOrPhone(params.customerIdOrPhone);
+    if (!customer) {
+      return { success: false, statusCode: 404, error: 'العميل غير موجود بالنظام' };
+    }
+
+    const ledger = this.getPointsLedger();
+    const balance = computeCustomerPointsFromLedger(customer.id, ledger);
+    const decision = evaluateRedemptionTransaction({
+      availablePoints: balance.availablePoints,
+      pointsCost: reward.pointsCost,
+    });
+    if (!decision.allowed) {
+      return {
+        success: false,
+        statusCode: 400,
+        error: decision.message,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const voucherCode = generateRewardVoucherCode();
+    const redemption: RewardRedemption = {
+      id: `red-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      rewardId: reward.id,
+      rewardTitle: reward.title,
+      customerId: customer.id,
+      customerPhone: customer.phone,
+      customerName: customer.name,
+      pointsSpent: reward.pointsCost,
+      voucherCode,
+      discountValue: reward.discountValue || 0,
+      status: 'active',
+      createdAt: now,
+    };
+
+    const deductionEntry: PointsLedgerEntry = {
+      id: `ledger-red-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      customerId: customer.id,
+      customerPhone: customer.phone,
+      customerName: customer.name,
+      type: 'reward_redemption',
+      points: -Math.abs(reward.pointsCost),
+      status: 'redeemed',
+      source: 'reward',
+      description: `استبدال مكافأة: ${reward.title} (كود: ${voucherCode})`,
+      referenceId: `redemption-${redemption.id}`,
+      createdAt: now,
+      createdBy: params.requestedByAdmin ? 'admin' : 'customer',
+    };
+
+    this.addPointsLedgerEntry(deductionEntry);
+    this.saveRedemption(redemption);
+    return { success: true, statusCode: 201, redemption };
   }
 }
 

@@ -5,7 +5,6 @@ import {
   Customer,
   StoreSettings,
   AdminUser,
-  AdminCredentials,
   DeliveryAgent,
   AuditLog,
   PointsLedgerEntry,
@@ -47,7 +46,6 @@ const STORAGE_KEYS = {
   SETTINGS: 'topstore_settings_v1',
   CUSTOMERS: 'topstore_customers_v1',
   ADMIN_AUTH: 'topstore_admin_auth_v1',
-  ADMIN_CREDENTIALS: 'topstore_admin_credentials_v1',
   AGENTS: 'topstore_agents_v1',
   AUDIT_LOGS: 'topstore_audit_logs_v1',
   POINTS_LEDGER: 'topstore_points_ledger_v1',
@@ -83,6 +81,8 @@ export function initializeStorage() {
   try {
     // B4-A: Always purge legacy invoice keys from browser localStorage
     purgeLegacyInvoiceLocalStorage();
+    // B1 Security: Purge any legacy plaintext admin credentials from browser localStorage
+    localStorage.removeItem('topstore_admin_credentials_v1');
     if (!localStorage.getItem(STORAGE_KEYS.SHIPMENTS)) {
     localStorage.setItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(INITIAL_DEMO_SHIPMENTS));
   }
@@ -603,39 +603,6 @@ export const LocalStore = {
       localStorage.setItem('topstore_admin_explicit_logout', 'true');
       localStorage.removeItem(STORAGE_KEYS.ADMIN_AUTH);
     }
-  },
-
-  getAdminCredentials(): AdminCredentials {
-    try {
-      const data = localStorage.getItem(STORAGE_KEYS.ADMIN_CREDENTIALS);
-      if (data) {
-        const parsed = JSON.parse(data);
-        if (parsed.password === 'admin123') {
-          parsed.password = 'masnaamasnaa';
-          localStorage.setItem(STORAGE_KEYS.ADMIN_CREDENTIALS, JSON.stringify(parsed));
-        }
-        if (!parsed.email || parsed.email === 'admin@topstore.com') {
-          parsed.email = 'mmjly099@gmail.com';
-          localStorage.setItem(STORAGE_KEYS.ADMIN_CREDENTIALS, JSON.stringify(parsed));
-        }
-        return parsed;
-      }
-      return {
-        email: 'mmjly099@gmail.com',
-        password: 'masnaamasnaa',
-        name: 'مدير نظام Darp',
-      };
-    } catch {
-      return {
-        email: 'mmjly099@gmail.com',
-        password: 'masnaamasnaa',
-        name: 'مدير نظام Darp',
-      };
-    }
-  },
-
-  saveAdminCredentials(credentials: AdminCredentials): void {
-    localStorage.setItem(STORAGE_KEYS.ADMIN_CREDENTIALS, JSON.stringify(credentials));
   },
 
   // ==========================================

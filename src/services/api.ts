@@ -7,7 +7,6 @@ import {
   Customer,
   StoreSettings,
   AdminUser,
-  AdminCredentials,
   TrackingVerificationResult,
   ControlMode,
   DeliveryAgent,
@@ -94,6 +93,7 @@ import {
   signOutFirebaseAdmin,
   hasVerifiedFirebaseAdminAuth,
   onFirebaseAdminAuthChange,
+  getFirebaseAdminIdToken,
 } from './firebase';
 import { logShipmentPathDiagnostic } from './firestoreDiagnostics';
 import {
@@ -217,6 +217,51 @@ export function isTrackingMatching(targetTracking: string, queryTracking: string
   return false;
 }
 
+const CUSTOMER_SCOPE_TOKENS_KEY = 'darp_customer_scope_tokens_v1';
+const memoryCustomerTokens = new Map<string, string>();
+
+function storeCustomerScopeToken(phone: string | undefined, token: string | undefined): void {
+  if (!phone || !token) return;
+  const clean = cleanPhoneNumber(phone);
+  if (!clean) return;
+  memoryCustomerTokens.set(clean, token);
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem(CUSTOMER_SCOPE_TOKENS_KEY);
+      const map = raw ? JSON.parse(raw) : {};
+      map[clean] = token;
+      sessionStorage.setItem(CUSTOMER_SCOPE_TOKENS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getCustomerScopeToken(phoneOrId?: string): string | null {
+  const clean = phoneOrId ? cleanPhoneNumber(phoneOrId) : '';
+  if (clean && memoryCustomerTokens.has(clean)) {
+    return memoryCustomerTokens.get(clean) || null;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem(CUSTOMER_SCOPE_TOKENS_KEY);
+      if (raw) {
+        const map = JSON.parse(raw) as Record<string, string>;
+        if (clean && map[clean]) return map[clean];
+        const first = Object.values(map)[0];
+        if (first) return first;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (!clean) {
+    const firstMem = Array.from(memoryCustomerTokens.values())[0];
+    if (firstMem) return firstMem;
+  }
+  return null;
+}
+
 function getAdminToken(): string | null {
   return LocalStore.getAdminAuth()?.token || null;
 }
@@ -224,6 +269,18 @@ function getAdminToken(): string | null {
 function getAdminAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getAdminToken();
   return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+}
+
+function getCustomerOrAdminHeaders(
+  phoneOrId?: string,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  const adminToken = getAdminToken();
+  if (adminToken) {
+    return { ...extra, Authorization: `Bearer ${adminToken}` };
+  }
+  const customerToken = getCustomerScopeToken(phoneOrId);
+  return customerToken ? { ...extra, 'x-customer-token': customerToken } : { ...extra };
 }
 
 async function fetchWithRetry(
@@ -684,35 +741,79 @@ export const TrackingAPI = {
         const res = await fetch('/api/auth/verify', {
           headers: { Authorization: `Bearer ${current.token}` },
         });
-        if (res.ok) return current;
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.user) {
+            const refreshed: AdminUser = {
+              ...current,
+              email: data.user.email || current.email,
+              name: data.user.name || current.name,
+            };
+            LocalStore.setAdminAuth(refreshed);
+            return refreshed;
+          }
+          return current;
+        }
+        if (res.status === 401 || res.status === 403) {
+          // Try silent exchange if Firebase Google admin is signed in
+          const fbIdToken = await getFirebaseAdminIdToken().catch(() => null);
+          if (fbIdToken) {
+            const exRes = await fetch('/api/auth/login', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${fbIdToken}`,
+              },
+              body: JSON.stringify({}),
+            });
+            if (exRes.ok) {
+              const exData = await exRes.json().catch(() => null);
+              if (exData?.success && exData?.token) {
+                const upgraded: AdminUser = {
+                  ...current,
+                  ...(exData.user || {}),
+                  token: exData.token,
+                };
+                LocalStore.setAdminAuth(upgraded);
+                return upgraded;
+              }
+            }
+          }
+          LocalStore.setAdminAuth(null);
+          return null;
+        }
       } catch {
         return current;
       }
     }
-    const creds = LocalStore.getAdminCredentials();
-    try {
-      const loginRes = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: creds.email || current.email || 'mmjly099@gmail.com',
-          password: creds.password || 'masnaamasnaa',
-        }),
-      });
-      if (loginRes.ok) {
-        const data = await loginRes.json();
-        if (data?.success && data?.token) {
-          const upgraded: AdminUser = {
-            ...current,
-            ...(data.user || {}),
-            token: data.token,
-          };
-          LocalStore.setAdminAuth(upgraded);
-          return upgraded;
+
+    // Legacy unsigned token: upgrade cleanly ONLY via active Firebase Admin ID token
+    const fbIdToken = await getFirebaseAdminIdToken().catch(() => null);
+    if (fbIdToken) {
+      try {
+        const loginRes = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${fbIdToken}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (loginRes.ok) {
+          const data = await loginRes.json().catch(() => null);
+          if (data?.success && data?.token) {
+            const upgraded: AdminUser = {
+              ...current,
+              ...(data.user || {}),
+              token: data.token,
+            };
+            LocalStore.setAdminAuth(upgraded);
+            return upgraded;
+          }
         }
+      } catch {
+        // Ignore offline network error
       }
-    } catch {
-      // Ignore offline network error
     }
     return current;
   },
@@ -1054,6 +1155,9 @@ export const TrackingAPI = {
           if (res.status >= 500 || res.status === 405 || !res.ok || !data) {
             serverConnectionFailed = true;
           } else if (data.success && data.shipment) {
+            if (typeof data.customerToken === 'string' && data.customerToken) {
+              storeCustomerScopeToken(phone || data.matchedCustomer?.phone, data.customerToken);
+            }
             const s: Shipment = data.shipment;
             const resolvedMatched =
               data.matchedCustomer ||
@@ -1409,6 +1513,9 @@ export const TrackingAPI = {
       if (res.status >= 500 || res.status === 405 || !res.ok || !data) {
         serverConnectionFailed = true;
       } else if (data?.success && Array.isArray(data.shipments)) {
+        if (typeof data.customerToken === 'string' && data.customerToken) {
+          storeCustomerScopeToken(data.phone || phone, data.customerToken);
+        }
         serverShipments = data.shipments;
       }
     } else {
@@ -3320,10 +3427,12 @@ export const TrackingAPI = {
       LocalStore.saveShipments(evaluatedShipments);
     }
 
-    fetch('/api/shipments/auto-transition-check', {
-      method: 'POST',
-      headers: getAdminAuthHeaders(),
-    }).catch(() => {});
+    if (getAdminToken()) {
+      fetch('/api/shipments/auto-transition-check', {
+        method: 'POST',
+        headers: getAdminAuthHeaders(),
+      }).catch(() => {});
+    }
 
     return {
       evaluatedCount: shipments.length,
@@ -3628,58 +3737,33 @@ export const TrackingAPI = {
   },
 
   async loginAdmin(email: string, password: string): Promise<AdminUser> {
-    const storedCreds = LocalStore.getAdminCredentials();
     const inputEmail = email.trim().toLowerCase();
     const inputPass = password;
 
-    if (inputEmail !== 'mmjly099@gmail.com') {
-      throw new Error('بيانات الدخول غير صحيحة أو غير مصرح بها');
+    if (!inputEmail || !inputPass) {
+      throw new Error('البريد الإلكتروني وكلمة المرور مطلوبة');
     }
 
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: inputEmail, password: inputPass }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.success && data?.token) {
-        const user: AdminUser = {
-          id: data.user?.id || 'admin-01',
-          email: data.user?.email || 'mmjly099@gmail.com',
-          name: data.user?.name || storedCreds.name || 'مالك ومدير Darp',
-          role: 'admin',
-          token: data.token,
-        };
-        LocalStore.setAdminAuth(user);
-        return user;
-      }
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(data?.error || 'كلمة المرور غير صحيحة');
-      }
-    } catch (err: any) {
-      if (err?.message && (err.message.includes('غير صحيحة') || err.message.includes('الدخول'))) {
-        throw err;
-      }
-    }
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: inputEmail, password: inputPass }),
+    });
+    const data = await res.json().catch(() => null);
 
-    const isMatch =
-      inputEmail === storedCreds.email.toLowerCase() && inputPass === storedCreds.password;
-    const isDefaultBackup = inputPass === 'masnaamasnaa';
-
-    if (isMatch || isDefaultBackup) {
+    if (res.ok && data?.success && data?.token) {
       const user: AdminUser = {
-        id: 'admin-01',
-        email: 'mmjly099@gmail.com',
-        name: storedCreds.name || 'مالك ومدير Darp',
+        id: data.user?.id || 'admin-01',
+        email: data.user?.email || inputEmail,
+        name: data.user?.name || 'مالك ومدير Darp',
         role: 'admin',
-        token: `topstore-token-${Date.now()}`,
+        token: data.token,
       };
       LocalStore.setAdminAuth(user);
       return user;
     }
 
-    throw new Error('كلمة المرور غير صحيحة');
+    throw new Error(data?.error || 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
   },
 
   async changeAdminPassword(params: {
@@ -3687,44 +3771,52 @@ export const TrackingAPI = {
     newPassword: string;
     newEmail?: string;
   }): Promise<{ success: boolean; message: string }> {
-    const storedCreds = LocalStore.getAdminCredentials();
-
-    if (params.currentPassword !== storedCreds.password && params.currentPassword !== 'masnaamasnaa') {
-      throw new Error('كلمة المرور الحالية غير صحيحة');
+    if (!params.currentPassword) {
+      throw new Error('يرجى إدخال كلمة المرور الحالية');
+    }
+    if (!params.newPassword || params.newPassword.trim().length < 8) {
+      throw new Error('كلمة المرور الجديدة يجب ألا تقل عن 8 خانات للأمان');
     }
 
-    if (!params.newPassword || params.newPassword.length < 4) {
-      throw new Error('كلمة المرور الجديدة يجب ألا تقل عن 4 خانات');
+    await this.ensureServerAdminSession().catch(() => null);
+    const res = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        currentPassword: params.currentPassword,
+        newPassword: params.newPassword.trim(),
+        newEmail: params.newEmail?.trim().toLowerCase(),
+      }),
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'تعذر تحديث كلمة المرور على الخادم');
     }
 
-    const updatedCreds: AdminCredentials = {
-      ...storedCreds,
-      password: params.newPassword,
-      email: params.newEmail?.trim().toLowerCase() || storedCreds.email,
-    };
-
-    LocalStore.saveAdminCredentials(updatedCreds);
-
-    // Update active admin session if logged in
     const currentAdmin = LocalStore.getAdminAuth();
     if (currentAdmin) {
       LocalStore.setAdminAuth({
         ...currentAdmin,
-        email: updatedCreds.email,
+        email: data.user?.email || params.newEmail?.trim().toLowerCase() || currentAdmin.email,
+        name: data.user?.name || currentAdmin.name,
+        token: data.token || currentAdmin.token,
       });
     }
 
     return {
       success: true,
-      message: 'تم تحديث كلمة المرور وبيانات الحساب بنجاح',
+      message: data.message || 'تم تحديث كلمة المرور وبيانات الحساب بنجاح',
     };
   },
 
-  getAdminCredentials(): AdminCredentials {
-    return LocalStore.getAdminCredentials();
-  },
-
   async logoutAdmin(): Promise<void> {
+    if (getAdminToken()) {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: getAdminAuthHeaders(),
+      }).catch(() => {});
+    }
     LocalStore.setAdminAuth(null);
     await signOutFirebaseAdmin();
   },
@@ -3744,9 +3836,10 @@ export const TrackingAPI = {
     lastError: string | null;
   } {
     const ok = hasVerifiedFirebaseAdminAuth();
+    const current = LocalStore.getAdminAuth();
     return {
       isCloudConnected: ok,
-      email: ok ? 'mmjly099@gmail.com' : null,
+      email: ok ? current?.email || null : null,
       pendingCount: readPendingCloudIds().length,
       lastError: lastCloudSyncErrorMessage,
     };
@@ -3966,34 +4059,38 @@ export const TrackingAPI = {
 
   async signInCloudAdminWithGoogle(): Promise<AdminUser> {
     const cloudUser = await signInAdminWithGoogle();
-    const creds = LocalStore.getAdminCredentials();
+    const idToken = await getFirebaseAdminIdToken();
     const current = LocalStore.getAdminAuth();
 
     let serverToken = current?.token && current.token.includes('.') ? current.token : '';
-    let serverUserName = current?.name || cloudUser.name || creds.name || 'مالك ومدير Darp';
+    let serverUserName = current?.name || cloudUser.name || 'مالك ومدير Darp';
 
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cloudUser.email,
-          password: creds.password || 'masnaamasnaa',
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.success && data?.token) {
-        serverToken = data.token;
-        if (data.user?.name) serverUserName = data.user.name;
+    if (idToken) {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success && data?.token) {
+          serverToken = data.token;
+          if (data.user?.name) serverUserName = data.user.name;
+        }
+      } catch {
+        // Cloud auth remains active; server sync retries on next verification
       }
-    } catch {}
+    }
 
     const user: AdminUser = {
       id: current?.id || 'admin-01',
       email: cloudUser.email,
       name: serverUserName,
       role: 'admin',
-      token: serverToken || `topstore-token-${Date.now()}`,
+      token: serverToken,
     };
     LocalStore.setAdminAuth(user);
     return user;
@@ -4211,12 +4308,15 @@ export const TrackingAPI = {
         body: JSON.stringify(params),
       });
 
+      const data = await response.json().catch(() => null);
+      if (response.status === 429 && data?.error) {
+        return data.error;
+      }
       if (!response.ok) {
-        throw new Error('فشل الاتصال بمساعد الذكاء الاصطناعي');
+        throw new Error(data?.error || 'فشل الاتصال بمساعد الذكاء الاصطناعي');
       }
 
-      const data = await response.json();
-      return data.reply || 'أهلاً بك! كيف يمكنني مساعدتك اليوم بخصوص شحنات Darp؟';
+      return data?.reply || 'أهلاً بك! كيف يمكنني مساعدتك اليوم بخصوص شحنات Darp؟';
     } catch (error) {
       console.error('Error contacting AI Assistant:', error);
       return 'مرحباً بك! أنا مساعد Darp اللوجستي الذكي. يسعدني الإجابة عن مواعيد الشحن، مراحل التتبع، أو التخليص الجمركي.';
@@ -4692,7 +4792,7 @@ export const TrackingAPI = {
       const url = customerIdOrPhone
         ? `/api/loyalty/ledger?customerId=${encodeURIComponent(customerIdOrPhone)}`
         : '/api/loyalty/ledger';
-      const res = await fetch(url, { headers: getAdminAuthHeaders() });
+      const res = await fetch(url, { headers: getCustomerOrAdminHeaders(customerIdOrPhone) });
       if (res.ok) {
         return await res.json();
       }
@@ -4742,7 +4842,7 @@ export const TrackingAPI = {
       const url = customerIdOrPhone
         ? `/api/loyalty/redemptions?customerId=${encodeURIComponent(customerIdOrPhone)}`
         : '/api/loyalty/redemptions';
-      const res = await fetch(url, { headers: getAdminAuthHeaders() });
+      const res = await fetch(url, { headers: getCustomerOrAdminHeaders(customerIdOrPhone) });
       if (res.ok) {
         return await res.json();
       }
@@ -4838,6 +4938,26 @@ export const TrackingAPI = {
     LocalStore.savePointsLedgerEntry(ledgerDeduction);
     LocalStore.saveRedemption(redemption);
 
+    // Sync redemption to protected server endpoint when customer/admin token is present
+    try {
+      const headers = getCustomerOrAdminHeaders(customerIdOrPhone, {
+        'Content-Type': 'application/json',
+      });
+      if (headers.Authorization || headers['x-customer-token']) {
+        await fetch('/api/loyalty/redemptions', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            rewardId: reward.id,
+            customerId: customer.id,
+            customerPhone: customer.phone,
+          }),
+        });
+      }
+    } catch {
+      // Offline fallback remains persisted locally
+    }
+
     LocalStore.saveNotification({
       id: `notif-red-${Date.now()}`,
       shipmentId: 'loyalty',
@@ -4862,7 +4982,7 @@ export const TrackingAPI = {
       const url = referrerCodeOrPhone
         ? `/api/loyalty/referrals?code=${encodeURIComponent(referrerCodeOrPhone)}`
         : '/api/loyalty/referrals';
-      const res = await fetch(url, { headers: getAdminAuthHeaders() });
+      const res = await fetch(url, { headers: getCustomerOrAdminHeaders(referrerCodeOrPhone) });
       if (res.ok) {
         return await res.json();
       }
@@ -4927,6 +5047,24 @@ export const TrackingAPI = {
     };
 
     LocalStore.saveReferral(referral);
+    try {
+      const headers = getCustomerOrAdminHeaders(referrer.phone || referredPhone, {
+        'Content-Type': 'application/json',
+      });
+      if (headers.Authorization || headers['x-customer-token']) {
+        await fetch('/api/loyalty/referrals', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            referrerCode: cleanReferrerCode,
+            referredPhone,
+            referredName,
+          }),
+        });
+      }
+    } catch {
+      // Ignore offline error
+    }
     await FirebaseStore.saveReferral(referral).catch((err) => {
       recordMutationFailure('loyalty.saveReferral', err, { targetId: referral?.id });
     });

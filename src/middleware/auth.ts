@@ -7,7 +7,9 @@ export interface AuthRequest extends Request {
   user?: DecodedIdToken;
 }
 
-const ADMIN_EMAIL = 'mmjly099@gmail.com';
+function getExpectedAdminEmail(): string {
+  return (process.env.ADMIN_EMAIL || 'mmjly099@gmail.com').trim().toLowerCase();
+}
 
 export async function verifyFirebaseAdminBearer(
   req: AuthRequest
@@ -19,7 +21,7 @@ export async function verifyFirebaseAdminBearer(
   if (!token || token.split('.').length !== 3) return null;
   try {
     const decoded = await adminAuth.verifyIdToken(token);
-    if (!decoded.email_verified || decoded.email?.toLowerCase() !== ADMIN_EMAIL) {
+    if (!decoded.email_verified || decoded.email?.toLowerCase() !== getExpectedAdminEmail()) {
       return null;
     }
     req.user = decoded;

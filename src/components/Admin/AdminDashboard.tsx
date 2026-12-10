@@ -516,8 +516,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return Array.from(map.values());
       });
 
-      const creds = TrackingAPI.getAdminCredentials();
-      setAdminEmail(creds.email);
+      setAdminEmail(currentUser?.email || '');
       FirebaseStore.getShipmentsTotalCount()
         .then((cnt) => {
           if (typeof cnt === 'number' && cnt >= 0) setServerTotalShipmentsCount(cnt);
@@ -542,8 +541,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setPasswordStatusMsg({ text: 'يرجى إدخال كلمة المرور الجديدة', isError: true });
       return;
     }
-    if (newPassword.length < 4) {
-      setPasswordStatusMsg({ text: 'كلمة المرور الجديدة يجب ألا تقل عن 4 خانات', isError: true });
+    if (newPassword.trim().length < 8) {
+      setPasswordStatusMsg({ text: 'كلمة المرور الجديدة يجب ألا تقل عن 8 خانات للأمان', isError: true });
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -3093,7 +3092,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   />
                   <div className="w-11 h-11 rounded-2xl border border-slate-300 dark:border-[#C5A059]/30 flex items-center justify-center shrink-0 overflow-hidden shadow-xs">
                     <img
-                      src={settingsForm.logoUrl || '/logo.png'}
+                      src={
+                        settingsForm.logoUrl &&
+                        !/^(javascript:|vbscript:|data:text\/|data:image\/svg)/i.test(
+                          settingsForm.logoUrl.trim()
+                        )
+                          ? settingsForm.logoUrl
+                          : '/logo.png'
+                      }
                       alt="Logo preview"
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"

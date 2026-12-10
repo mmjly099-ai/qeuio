@@ -71,7 +71,10 @@ export async function getOrCreateUser(uid: string, email: string) {
         .values({
           uid,
           email,
-          role: email.toLowerCase() === 'mmjly099@gmail.com' ? 'admin' : 'viewer',
+          role:
+            email.toLowerCase() === (process.env.ADMIN_EMAIL || 'mmjly099@gmail.com').trim().toLowerCase()
+              ? 'admin'
+              : 'viewer',
           updatedAt: new Date(),
         })
         .onConflictDoUpdate({
@@ -343,3 +346,29 @@ export async function syncFullStateToPg(data: Record<string, any>): Promise<{
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
+
+export async function saveAppStateEntry(key: string, value: unknown): Promise<void> {
+  if (!isCloudSqlConfigured() || !key) return;
+  try {
+    await withPgRetry(() =>
+      db
+        .insert(appState)
+        .values({
+          key,
+          value: value as Record<string, any>,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: appState.key,
+          set: {
+            value: value as Record<string, any>,
+            updatedAt: new Date(),
+          },
+        })
+    );
+  } catch (error) {
+    const log = isTransientPgConnectionError(error) ? console.warn : console.error;
+    log(`Database query failed (saveAppStateEntry key=${key}):`, formatSafePgError(error));
+  }
+}
+

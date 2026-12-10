@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import path from 'path';
 import zlib from 'zlib';
 import { GoogleGenAI } from '@google/genai';
-import { serverDb, ServerDatabase, isPhoneMatching } from './server/db';
+import { cleanPhoneNumber, serverDb, ServerDatabase, isPhoneMatching } from './server/db';
 import {
   isForbiddenDelayNotification,
   isPrivacyLeakingAlert,
@@ -25,10 +25,29 @@ import {
   projectShipmentForCustomerList,
   deduplicateCustomerShipmentsByTracking,
 } from './src/services/customerShipmentsCache.ts';
+import {
+  loadServerAuthConfig,
+  saveServerAuthConfig,
+  getOrInitSessionSecret,
+  verifyAdminCredentials,
+  createUpdatedAdminAuthRecord,
+  createSignedAdminToken,
+  verifySignedAdminToken,
+  createCustomerScopeToken,
+  verifyCustomerScopeToken,
+  isUsingTransitionalDefaultAuth,
+  resolveConfiguredAdminEmail,
+  sanitizeLogoUrl,
+  type ServerAuthConfigRecord,
+  type VerifiedAdminTokenPayload,
+  type VerifiedCustomerTokenPayload,
+} from './server/authSecurity';
+import {
+  createPersistentRateLimiter,
+  resetAllRateLimiters,
+} from './server/rateLimiter';
 
 const PORT = 3000;
-const SESSION_SECRET =
-  process.env.DARP_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 export interface AppInstance {
   app: express.Express;
@@ -36,76 +55,17 @@ export interface AppInstance {
   issueAdminToken: () => string;
 }
 
-function signAdminToken(payload: string): string {
-  return crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex').slice(0, 24);
-}
-
-function createSignedAdminToken(): string {
-  const payload = `ts-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
-  const sig = signAdminToken(payload);
-  return `${payload}.${sig}`;
-}
-
-function isValidSignedAdminToken(token: string): boolean {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [payload, sig] = parts;
-  if (!payload || !sig) return false;
-  const expected = signAdminToken(payload);
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length) return false;
-  return crypto.timingSafeEqual(sigBuf, expBuf);
-}
-
-// Sliding-window in-memory rate limiter for public tracking lookup endpoints
-const trackingRateBuckets = new Map<string, number[]>();
-
 export function resetTrackingRateLimiter(): void {
-  trackingRateBuckets.clear();
+  resetAllRateLimiters();
 }
 
-function getClientIp(req: express.Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown';
-}
-
-function createTrackingRateLimiter(options?: { windowMs?: number; maxRequests?: number }) {
-  const windowMs = options?.windowMs ?? 60_000;
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const maxRequests =
-      options?.maxRequests ??
-      Math.max(5, Number(process.env.TRACK_RATE_LIMIT_MAX || 45));
-    const ip = getClientIp(req);
-    const now = Date.now();
-    const prev = trackingRateBuckets.get(ip) || [];
-    const recent = prev.filter((ts) => now - ts < windowMs);
-    if (recent.length >= maxRequests) {
-      const oldest = recent[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({
-        success: false,
-        statusCode: 429,
-        retryAfterSec,
-        error: `تم تجاوز الحد المسموح لمحاولات البحث المتكررة. يرجى الانتظار ${retryAfterSec} ثانية ثم المحاولة مجدداً.`,
-      });
-    }
-    recent.push(now);
-    trackingRateBuckets.set(ip, recent);
-    if (trackingRateBuckets.size > 2000) {
-      for (const [k, list] of trackingRateBuckets.entries()) {
-        if (list.length === 0 || now - list[list.length - 1] >= windowMs) {
-          trackingRateBuckets.delete(k);
-        }
-      }
-    }
-    next();
-  };
+function sanitizePromptText(value: unknown, maxLen = 120): string {
+  if (value === undefined || value === null) return '';
+  return String(value)
+    .replace(/[\r\n\t\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
 // Initialize Gemini Client
@@ -128,7 +88,20 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-  const activeSessions = new Set<string>();
+  const revokedAdminJtis = new Set<string>();
+
+  const getCurrentAuthConfig = (): ServerAuthConfigRecord => {
+    return loadServerAuthConfig(db.getDataDir(), db.getPgServerAuthConfig());
+  };
+
+  const getSessionSecret = (): string => {
+    const { secret } = getOrInitSessionSecret(
+      db.getDataDir(),
+      db.getPgServerAuthConfig(),
+      (cfg) => db.persistServerAuthConfigToPg(cfg)
+    );
+    return secret;
+  };
 
   const extractBearerToken = (req: express.Request): string | null => {
     const authHeader = req.headers.authorization;
@@ -138,13 +111,65 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
     return null;
   };
 
-  const isAdminRequest = (req: express.Request): boolean => {
-    if (req.headers['x-role'] === 'customer' || req.headers['x-customer-phone']) {
-      return false;
+  const extractCookie = (req: express.Request, name: string): string | null => {
+    const raw = req.headers.cookie;
+    if (!raw) return null;
+    for (const part of raw.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      if (part.slice(0, eq).trim() === name) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1).trim());
+        } catch {
+          return part.slice(eq + 1).trim();
+        }
+      }
     }
-    const token = extractBearerToken(req);
-    if (!token) return false;
-    return activeSessions.has(token) || isValidSignedAdminToken(token);
+    return null;
+  };
+
+  const getVerifiedAdminTokenPayload = (req: express.Request): VerifiedAdminTokenPayload | null => {
+    if (
+      req.headers['x-role'] === 'customer' ||
+      req.headers['x-customer-phone'] ||
+      req.headers['x-customer-token']
+    ) {
+      return null;
+    }
+    const token = extractBearerToken(req) || extractCookie(req, '_darp_admin');
+    if (!token) return null;
+    return verifySignedAdminToken(getSessionSecret(), token, revokedAdminJtis);
+  };
+
+  const isAdminRequest = (req: express.Request): boolean => {
+    return Boolean(getVerifiedAdminTokenPayload(req));
+  };
+
+  const isAdminOrFirebaseAdmin = async (req: AuthRequest): Promise<{
+    isAdmin: boolean;
+    email?: string;
+  }> => {
+    const hmacPayload = getVerifiedAdminTokenPayload(req);
+    if (hmacPayload) {
+      return { isAdmin: true, email: hmacPayload.email };
+    }
+    const decoded = await verifyFirebaseAdminBearer(req);
+    if (decoded) {
+      return { isAdmin: true, email: decoded.email || resolveConfiguredAdminEmail(getCurrentAuthConfig()) };
+    }
+    return { isAdmin: false };
+  };
+
+  const extractVerifiedCustomerScope = (
+    req: express.Request
+  ): VerifiedCustomerTokenPayload | null => {
+    const headerToken = req.headers['x-customer-token'];
+    const bearer = extractBearerToken(req);
+    const candidate =
+      (typeof headerToken === 'string' && headerToken.trim()) ||
+      (bearer && bearer.startsWith('c1.') ? bearer : null);
+    if (!candidate) return null;
+    return verifyCustomerScopeToken(getSessionSecret(), candidate);
   };
 
   // B4-B: Lightweight built-in gzip compression for /api JSON responses >= 1KB (zero extra deps)
@@ -186,11 +211,8 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
     res: express.Response,
     next: express.NextFunction
   ) => {
-    if (isAdminRequest(req)) {
-      return next();
-    }
-    const decoded = await verifyFirebaseAdminBearer(req);
-    if (decoded) {
+    const check = await isAdminOrFirebaseAdmin(req);
+    if (check.isAdmin) {
       return next();
     }
     return res.status(403).json({
@@ -198,6 +220,46 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
       error: 'غير مصرح لك بتنفيذ هذا الإجراء. هذه الصلاحية مخصصة حصراً لمدير النظام.',
     });
   };
+
+  const authLoginRateLimit = createPersistentRateLimiter({
+    scope: 'auth',
+    windowMs: 5 * 60_000,
+    getMaxRequests: () => Math.max(3, Number(process.env.AUTH_LOGIN_RATE_LIMIT_MAX || 10)),
+    getSecret: getSessionSecret,
+    onSecurityPersist: (b) => db.persistRateBucketsToPg(b),
+    persistImmediatelyOnBlock: true,
+    errorMessage: (retryAfterSec) =>
+      `تم تجاوز الحد المسموح لمحاولات تسجيل الدخول. يرجى الانتظار ${retryAfterSec} ثانية ثم المحاولة مجدداً.`,
+  });
+
+  const aiChatRateLimit = createPersistentRateLimiter({
+    scope: 'ai',
+    windowMs: 60_000,
+    getMaxRequests: () => Math.max(3, Number(process.env.AI_RATE_LIMIT_MAX || 12)),
+    getSecret: getSessionSecret,
+    onSecurityPersist: (b) => db.persistRateBucketsToPg(b),
+    persistImmediatelyOnBlock: true,
+    errorMessage: (retryAfterSec) =>
+      `تم تجاوز الحد المسموح لطلبات المساعد الذكي. يرجى الانتظار ${retryAfterSec} ثانية ثم المحاولة مجدداً.`,
+  });
+
+  const publicTrackRateLimit = createPersistentRateLimiter({
+    scope: 'track',
+    windowMs: 60_000,
+    getMaxRequests: () => Math.max(5, Number(process.env.TRACK_RATE_LIMIT_MAX || 45)),
+    getSecret: getSessionSecret,
+    errorMessage: (retryAfterSec) =>
+      `تم تجاوز الحد المسموح لمحاولات البحث المتكررة. يرجى الانتظار ${retryAfterSec} ثانية ثم المحاولة مجدداً.`,
+  });
+
+  const loyaltyWriteRateLimit = createPersistentRateLimiter({
+    scope: 'loyalty',
+    windowMs: 60_000,
+    getMaxRequests: () => 20,
+    getSecret: getSessionSecret,
+    errorMessage: (retryAfterSec) =>
+      `تم تجاوز الحد المسموح لعمليات الولاء المتكررة. يرجى الانتظار ${retryAfterSec} ثانية ثم المحاولة مجدداً.`,
+  });
 
   // ==========================================
   // REST API Routes
@@ -224,14 +286,42 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
     });
   });
 
-  // AI Assistant Chat Route
-  app.post('/api/ai/chat', async (req, res) => {
+  // AI Assistant Chat Route (Rate-limited, bounded inputs, server-canonical store settings)
+  app.post('/api/ai/chat', aiChatRateLimit, async (req, res) => {
     try {
-      const { message, history, currentShipment, settings } = req.body;
+      res.setHeader('Cache-Control', 'no-store');
+      const { message, history, currentShipment } = req.body || {};
 
-      if (!message || typeof message !== 'string') {
+      if (!message || typeof message !== 'string' || !message.trim()) {
         return res.status(400).json({ error: 'نص الرسالة مطلوب' });
       }
+      if (message.trim().length > 1500) {
+        return res.status(400).json({ error: 'الرسالة طويلة جداً (الحد الأقصى 1500 حرف)' });
+      }
+
+      // Never trust client-supplied settings in system prompts or contact phone numbers
+      const settings = db.getSettings();
+      const safeShipment =
+        currentShipment && typeof currentShipment === 'object'
+          ? {
+              trackingNumber: sanitizePromptText(currentShipment.trackingNumber, 48),
+              customerName: sanitizePromptText(
+                currentShipment.customerName || currentShipment.recipientName,
+                64
+              ),
+              destination: sanitizePromptText(
+                currentShipment.destination || currentShipment.destinationCity,
+                80
+              ),
+              currentLocation: sanitizePromptText(currentShipment.currentLocation, 80),
+              status: sanitizePromptText(currentShipment.status, 32),
+              currentStage: sanitizePromptText(currentShipment.currentStage, 64),
+              estimatedDelivery: sanitizePromptText(
+                currentShipment.estimatedDelivery || currentShipment.estimatedDeliveryDate,
+                48
+              ),
+            }
+          : null;
 
       const ai = getGeminiClient();
 
@@ -249,19 +339,19 @@ export function createApp(db: ServerDatabase = serverDb): express.Express {
 2. بيانات المتجر الرسمية للدعم:
    - اسم المتجر: ${settings?.storeName || 'Darp'}
    - واتساب خدمة العملاء: ${settings?.whatsappNumber || '784960100'}
-   - هاتف الدعم المباشر: ${settings?.supportPhone || '784960100'}
-   - مسؤول الشحن والتخليص الجمركي: ${settings?.shippingOfficerNumber || '775210943'}
+   - هاتف الدعم المباشر: ${settings?.phoneNumber || settings?.whatsappNumber || '784960100'}
+   - مسؤول الشحن والتخليص الجمركي: ${settings?.shippingManagerPhone || '781930996'}
 
 ${
-  currentShipment
+  safeShipment && safeShipment.trackingNumber
     ? `3. بيانات الشحنة الحالية المعروضة أمام العميل (استند إليها إذا سأل عن شحنته):
-   - رقم التتبع: ${currentShipment.trackingNumber}
-   - المستلم: ${currentShipment.customerName || currentShipment.recipientName || ''} (${currentShipment.phone || currentShipment.recipientPhone || ''})
-   - الوجهة: ${currentShipment.destination || currentShipment.destinationCity || ''}
-   - الموقع الحالي: ${currentShipment.currentLocation}
-   - الحالة اللوجستية: ${currentShipment.status}
-   - المرحلة الحالية: ${currentShipment.currentStage || ''}
-   - موعد الوصول المتوقع: ${currentShipment.estimatedDelivery || currentShipment.estimatedDeliveryDate || ''}`
+   - رقم التتبع: ${safeShipment.trackingNumber}
+   - المستلم: ${safeShipment.customerName || ''}
+   - الوجهة: ${safeShipment.destination || ''}
+   - الموقع الحالي: ${safeShipment.currentLocation}
+   - الحالة اللوجستية: ${safeShipment.status}
+   - المرحلة الحالية: ${safeShipment.currentStage || ''}
+   - موعد الوصول المتوقع: ${safeShipment.estimatedDelivery || ''}`
     : '3. العميل لا يتصفح شحنة معينة حالياً، أخبره أنه يمكنه كتابة رقم تتبعه ورقم هاتفه للبحث أو الاستفسار عن أي موضوع لوجستي عام.'
 }
 
@@ -276,10 +366,15 @@ ${
 
           if (Array.isArray(history) && history.length > 0) {
             for (const item of history.slice(-10)) {
-              if (item && item.text && (item.role === 'user' || item.role === 'model')) {
+              if (
+                item &&
+                typeof item.text === 'string' &&
+                item.text.trim() &&
+                (item.role === 'user' || item.role === 'model')
+              ) {
                 contents.push({
                   role: item.role,
-                  parts: [{ text: item.text }],
+                  parts: [{ text: item.text.trim().slice(0, 1000) }],
                 });
               }
             }
@@ -287,7 +382,7 @@ ${
 
           contents.push({
             role: 'user',
-            parts: [{ text: message }],
+            parts: [{ text: message.trim() }],
           });
 
           const response = await ai.models.generateContent({
@@ -316,13 +411,13 @@ ${
       } else if (msg.includes('جمرك') || msg.includes('تخليص') || msg.includes('تفتيش') || msg.includes('رسوم')) {
         fallbackReply = `🛡️ **مرحلة التخليص الجمركي وإجراءات الفحص:**\n\nتعتبر هذه المرحلة إجراءً نظامياً لفحص بوالص الشحن وتدقيق الفواتير ومطابقة الشحنات:\n* **مدة الإجراء:** تستغرق عادة من **1 إلى 3 أيام عمل**.\n* **المتابعة المباشرة:** يتابع مسؤول التخليص الخاص بـ Darp كافة المستندات والتراخيص لضمان فك الحظر والإفراج السريع.\n* **التحديث اللحظي:** بمجرد انتهاء التخليص، تنتقل الشحنة مباشرة إلى خط الفرز والتوزيع الداخلي.`;
       } else if (msg.includes('تواصل') || msg.includes('واتساب') || msg.includes('رقم') || msg.includes('خدمة العملاء') || msg.includes('اتصال') || msg.includes('دعم')) {
-        fallbackReply = `📞 **قنوات الدعم والتواصل المباشر مع Darp:**\n\n* 💬 **واتساب خدمة العملاء:** [${settings?.whatsappNumber || '784960100'}](https://wa.me/967${settings?.whatsappNumber || '784960100'})\n* 📱 **هاتف الدعم المباشر:** ${settings?.supportPhone || '784960100'}\n* 📦 **مسؤول الشحن والتخليص الجمركي:** ${settings?.shippingOfficerNumber || '775210943'}\n\nنحن بخدمتك دائماً للرد على أي استفسار وحل أي إشكالية فوراً!`;
+        fallbackReply = `📞 **قنوات الدعم والتواصل المباشر مع Darp:**\n\n* 💬 **واتساب خدمة العملاء:** [${settings?.whatsappNumber || '784960100'}](https://wa.me/967${settings?.whatsappNumber || '784960100'})\n* 📱 **هاتف الدعم المباشر:** ${settings?.phoneNumber || settings?.whatsappNumber || '784960100'}\n* 📦 **مسؤول الشحن والتخليص الجمركي:** ${settings?.shippingManagerPhone || '781930996'}\n\nنحن بخدمتك دائماً للرد على أي استفسار وحل أي إشكالية فوراً!`;
       } else if (msg.includes('شين') || msg.includes('shein') || msg.includes('تيمو') || msg.includes('temu') || msg.includes('علي') || msg.includes('aliexpress')) {
         fallbackReply = `🛍️ **الشحن من المتاجر العالمية (SHEIN / Temu / AliExpress):**\n\n* نوفر خدمة تجميع المشتريات من كافة المتاجر الصينية والعالمية في مستودعنا المركزي بشنتشن.\n* فحص جودة التغليف وإعادة التعبئة لتقليل الحجم والوزن لتوفير تكاليف الشحن.\n* إصدار بوليصة تتبع موحدة من نوع **Darp** تمكنك من متابعة مسار طلبك خطوة بخطوة حتى باب منزلك في اليمن.`;
       } else if (msg.includes('تأخير') || msg.includes('تأخرت') || msg.includes('مشكلة') || msg.includes('ضياع') || msg.includes('تلف')) {
-        fallbackReply = `🤝 **ضمانات الشحن وحالات التأخير:**\n\n* شحناتك مؤمنة ومحمية بالكامل تحت إشراف فريق Darp اللوجستي.\n* في حال حدوث أي تأخير ناتج عن فترات الأعياد، مواسم التخفيضات الكبرى، أو التدقيق الجمركي الموسع، يقوم فريقنا بمتابعة الشحنة يومياً وتزويدك بتقرير محدث.\n* يمكنك التواصل مع مسؤول الشحن مباشرة عبر الرقم **${settings?.shippingOfficerNumber || '775210943'}** لمتابعة استثنائية لشحنتك.`;
-      } else if (currentShipment) {
-        fallbackReply = `📦 **تفاصيل ومسار شحنتك الحالية (${currentShipment.trackingNumber}):**\n\n* **المستلم:** ${currentShipment.customerName || currentShipment.recipientName || ''}\n* **المحطة الحالية:** **${currentShipment.currentLocation}**\n* **الحالة:** ${currentShipment.status}\n* **وجهة الوصول:** ${currentShipment.destination || currentShipment.destinationCity || ''}\n* **موعد الوصول المتوقع:** ${currentShipment.estimatedDelivery || currentShipment.estimatedDeliveryDate || ''}\n\nشحنتك مسجلة وتتحرك وفق الخطة اللوجستية المعتمدة، وسنخطرك بكل جديد!`;
+        fallbackReply = `🤝 **ضمانات الشحن وحالات التأخير:**\n\n* شحناتك مؤمنة ومحمية بالكامل تحت إشراف فريق Darp اللوجستي.\n* في حال حدوث أي تأخير ناتج عن فترات الأعياد، مواسم التخفيضات الكبرى، أو التدقيق الجمركي الموسع، يقوم فريقنا بمتابعة الشحنة يومياً وتزويدك بتقرير محدث.\n* يمكنك التواصل مع مسؤول الشحن مباشرة عبر الرقم **${settings?.shippingManagerPhone || '781930996'}** لمتابعة استثنائية لشحنتك.`;
+      } else if (safeShipment && safeShipment.trackingNumber) {
+        fallbackReply = `📦 **تفاصيل ومسار شحنتك الحالية (${safeShipment.trackingNumber}):**\n\n* **المستلم:** ${safeShipment.customerName || ''}\n* **المحطة الحالية:** **${safeShipment.currentLocation}**\n* **الحالة:** ${safeShipment.status}\n* **وجهة الوصول:** ${safeShipment.destination || ''}\n* **موعد الوصول المتوقع:** ${safeShipment.estimatedDelivery || ''}\n\nشحنتك مسجلة وتتحرك وفق الخطة اللوجستية المعتمدة، وسنخطرك بكل جديد!`;
       } else {
         fallbackReply = `مرحباً بك! أنا **مساعد Darp اللوجستي الذكي** 🤖✨\n\nأنا جاهز للإجابة على **أي استفسار** لديك، مثل:\n1. 🔍 **تتبع شحنتك:** اكتب رقم التتبع ورقم هاتفك لأعرض لك موقع الشحنة الحالي بالتفصيل.\n2. ✈️ **مواعيد الشحن:** الفرق بين الشحن الجوي السريع والبحري الاقتصادي.\n3. 🛡️ **إجراءات الجمارك:** مراحل الفحص والتخليص ومواعيد الإفراج.\n4. 📦 **التجميع والتوصيل:** كيفية تجميع طلبات SHEIN و Temu والشحن لليمن.\n5. 📞 **الدعم المباشر:** التواصل مع مسؤولي خدمة العملاء والشحن.\n\nتفضل بطرح أي سؤال وسأجيبك فوراً وبكل سرور!`;
       }
@@ -332,46 +427,155 @@ ${
       console.error('AI Assistant Error:', error);
       res.status(500).json({
         error: 'حدث خطأ أثناء معالجة الطلب الذكي',
-        details: error?.message,
       });
     }
   });
 
-  // Admin Login
-  app.post('/api/auth/login', (req, res) => {
-    const { email, password } = req.body || {};
-    if (!email || !password) {
-      return res.status(400).json({ error: 'البريد الإلكتروني وكلمة المرور مطلوبة' });
-    }
+  const setAdminSessionCookie = (res: express.Response, token: string) => {
+    const isSecure = Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+    const attrs = [
+      `_darp_admin=${encodeURIComponent(token)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=604800',
+    ];
+    if (isSecure) attrs.push('Secure');
+    res.append('Set-Cookie', attrs.join('; '));
+  };
 
-    const cleanEmail = String(email).toLowerCase().trim();
-    const isOwnerEmail = cleanEmail === 'mmjly099@gmail.com';
-    const isValidPass = password === 'masnaamasnaa';
+  // Admin Login (Scrypt password verification OR Firebase Admin ID Token exchange)
+  app.post('/api/auth/login', authLoginRateLimit, async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authConfig = getCurrentAuthConfig();
 
-    if (isOwnerEmail && isValidPass) {
-      const token = createSignedAdminToken();
-      activeSessions.add(token);
+    // Support passwordless exchange when Firebase Admin Google ID Token is supplied in Bearer header
+    const decodedFb = await verifyFirebaseAdminBearer(req);
+    if (decodedFb && decodedFb.email) {
+      const resolvedEmail = decodedFb.email.toLowerCase();
+      const token = createSignedAdminToken(getSessionSecret(), resolvedEmail);
+      setAdminSessionCookie(res, token);
       return res.json({
         success: true,
         token,
+        usingDefaultPassword: isUsingTransitionalDefaultAuth(authConfig),
         user: {
           id: 'admin-01',
-          email: 'mmjly099@gmail.com',
-          name: 'مالك ومدير Darp',
+          email: resolvedEmail,
+          name: decodedFb.name || authConfig.name || 'مالك ومدير Darp',
+          role: 'admin',
+        },
+      });
+    }
+
+    const { email, password } = req.body || {};
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ error: 'البريد الإلكتروني وكلمة المرور مطلوبة' });
+    }
+
+    const check = verifyAdminCredentials(email, password, authConfig);
+    if (check.valid) {
+      const token = createSignedAdminToken(getSessionSecret(), check.resolvedEmail);
+      setAdminSessionCookie(res, token);
+      return res.json({
+        success: true,
+        token,
+        usingDefaultPassword: check.usingTransitionalDefault,
+        user: {
+          id: 'admin-01',
+          email: check.resolvedEmail,
+          name: check.resolvedName,
           role: 'admin',
         },
       });
     }
 
     return res.status(401).json({
-      error: 'الدخول للوحة الإدارة مخصص حصرياً لحساب المالك (mmjly099@gmail.com)',
+      error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة',
     });
   });
 
+  // Admin Password & Email Change (Server-Side Scrypt Persistence)
+  app.post('/api/auth/change-password', requireAdminAuth, async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { currentPassword, newPassword, newEmail } = req.body || {};
+
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ error: 'يرجى إدخال كلمة المرور الحالية' });
+    }
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+      return res.status(400).json({
+        error: 'كلمة المرور الجديدة يجب ألا تقل عن 8 خانات للأمان',
+      });
+    }
+    if (newEmail !== undefined) {
+      const cleanNewEmail = String(newEmail).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+        return res.status(400).json({ error: 'صيغة البريد الإلكتروني غير صالحة' });
+      }
+    }
+
+    const currentConfig = getCurrentAuthConfig();
+    const activeEmail = resolveConfiguredAdminEmail(currentConfig);
+    const currentCheck = verifyAdminCredentials(activeEmail, currentPassword, currentConfig);
+
+    if (!currentCheck.valid) {
+      return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
+    }
+
+    const updatedConfig = createUpdatedAdminAuthRecord(currentConfig, {
+      newPassword: newPassword.trim(),
+      newEmail: typeof newEmail === 'string' && newEmail.trim() ? newEmail.trim().toLowerCase() : activeEmail,
+    });
+
+    const saved = saveServerAuthConfig(updatedConfig, db.getDataDir());
+    db.persistServerAuthConfigToPg(saved);
+
+    const token = createSignedAdminToken(getSessionSecret(), saved.email || activeEmail);
+    setAdminSessionCookie(res, token);
+
+    return res.json({
+      success: true,
+      token,
+      usingDefaultPassword: false,
+      user: {
+        id: 'admin-01',
+        email: saved.email || activeEmail,
+        name: saved.name || 'مالك ومدير Darp',
+        role: 'admin',
+      },
+      message: 'تم تحديث كلمة المرور وبيانات الحساب بنجاح على الخادم',
+    });
+  });
+
+  // Admin Logout (Revokes active signed token + clears session cookie)
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const payload = getVerifiedAdminTokenPayload(req);
+    if (payload?.jti) {
+      revokedAdminJtis.add(payload.jti);
+    }
+    res.append('Set-Cookie', '_darp_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    return res.json({ success: true });
+  });
+
   // Admin Session Verification
-  app.get('/api/auth/verify', (req, res) => {
-    if (isAdminRequest(req)) {
-      return res.json({ valid: true });
+  app.get('/api/auth/verify', async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const check = await isAdminOrFirebaseAdmin(req);
+    if (check.isAdmin) {
+      const authConfig = getCurrentAuthConfig();
+      return res.json({
+        valid: true,
+        usingDefaultPassword: isUsingTransitionalDefaultAuth(authConfig),
+        sessionSecretFromEnv: Boolean(process.env.DARP_SESSION_SECRET?.trim()),
+        user: {
+          id: 'admin-01',
+          email: check.email || resolveConfiguredAdminEmail(authConfig),
+          name: authConfig.name || 'مالك ومدير Darp',
+          role: 'admin',
+        },
+      });
     }
     res.status(401).json({ valid: false });
   });
@@ -473,8 +677,6 @@ ${
   // Customer Scoped Tracking & Order Endpoints
   // ==========================================
 
-  const publicTrackRateLimit = createTrackingRateLimiter();
-
   // Public Customer Tracking Search (Unified Firestore + local seed, rate-limited, strict phone verification)
   app.post('/api/track', publicTrackRateLimit, async (req, res) => {
     try {
@@ -509,6 +711,18 @@ ${
       const cloudResult = cloudLookup.found && cloudLookup.result?.shipment ? cloudLookup.result : null;
       const validLocal = localResult.success && localResult.shipment ? localResult : null;
 
+      const buildCustomerTokenIfVerified = (winner: any): string | undefined => {
+        const cleanPh = cleanPhoneNumber(
+          String(phone || winner?.matchedCustomer?.phone || '')
+        );
+        if (!cleanPh || !phone) return undefined;
+        return createCustomerScopeToken(getSessionSecret(), {
+          phoneClean: cleanPh,
+          customerId: winner?.matchedCustomer?.id,
+          trackingNumber: winner?.shipment?.trackingNumber,
+        });
+      };
+
       if (cloudResult && validLocal) {
         const useCloud = isCandidateShipmentFresher(
           cloudResult.shipment!,
@@ -516,26 +730,32 @@ ${
           true
         );
         const winner = useCloud ? cloudResult : validLocal;
+        const customerToken = buildCustomerTokenIfVerified(winner);
         return res.json({
           ...winner,
           shipment: stripInternalCustomerFields(winner.shipment!),
           source: useCloud ? 'firestore' : 'server',
+          ...(customerToken ? { customerToken } : {}),
         });
       }
 
       if (cloudResult) {
+        const customerToken = buildCustomerTokenIfVerified(cloudResult);
         return res.json({
           ...cloudResult,
           shipment: stripInternalCustomerFields(cloudResult.shipment!),
           source: 'firestore',
+          ...(customerToken ? { customerToken } : {}),
         });
       }
 
       if (validLocal) {
+        const customerToken = buildCustomerTokenIfVerified(validLocal);
         return res.json({
           ...validLocal,
           shipment: stripInternalCustomerFields(validLocal.shipment!),
           source: 'server',
+          ...(customerToken ? { customerToken } : {}),
         });
       }
 
@@ -630,6 +850,15 @@ ${
       }
 
       const shipments = compact === true ? sliced.map((s) => projectShipmentForCustomerList(s)) : sliced;
+      const cleanPh = cleanPhoneNumber(localResult.phone || phone);
+      const customerRecord = cleanPh ? db.findCustomerByIdOrPhone(cleanPh) : undefined;
+      const customerToken =
+        cleanPh && (allScopedShipments.length > 0 || Boolean(customerRecord))
+          ? createCustomerScopeToken(getSessionSecret(), {
+              phoneClean: cleanPh,
+              customerId: customerRecord?.id,
+            })
+          : undefined;
 
       return res.json({
         success: true,
@@ -638,6 +867,7 @@ ${
         shipments,
         stats,
         ...(pagination ? { pagination } : {}),
+        ...(customerToken ? { customerToken } : {}),
       });
     } catch (err) {
       console.error('Error in POST /api/track/by-phone:', err);
@@ -692,23 +922,19 @@ ${
     }
   });
 
-  // Auto Transition Check & Advance (Public triggers evaluation safely without leaking raw shipments)
-  app.post('/api/shipments/auto-transition-check', (req, res) => {
+  // Auto Transition Check & Advance (Admin-protected only)
+  app.post('/api/shipments/auto-transition-check', requireAdminAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const updatedCount = db.autoEvaluateAllShipments();
-    if (isAdminRequest(req)) {
-      const shipments = db.getShipments();
-      return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
-    }
-    return res.json({ success: true, updatedCount });
+    const shipments = db.getShipments();
+    return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
   });
 
-  app.get('/api/shipments/auto-transition-check', (req, res) => {
+  app.get('/api/shipments/auto-transition-check', requireAdminAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const updatedCount = db.autoEvaluateAllShipments();
-    if (isAdminRequest(req)) {
-      const shipments = db.getShipments();
-      return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
-    }
-    return res.json({ success: true, updatedCount });
+    const shipments = db.getShipments();
+    return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
   });
 
   // ==========================================
@@ -1108,7 +1334,15 @@ ${
   });
 
   app.put('/api/settings', requireAdminAuth, (req, res) => {
-    const updated = db.updateSettings(req.body);
+    const payload = { ...(req.body || {}) };
+    if (payload.logoUrl !== undefined) {
+      const logoCheck = sanitizeLogoUrl(payload.logoUrl);
+      if (!logoCheck.ok) {
+        return res.status(400).json({ success: false, error: logoCheck.error });
+      }
+      payload.logoUrl = logoCheck.value;
+    }
+    const updated = db.updateSettings(payload);
     res.json(updated);
   });
 
@@ -1205,16 +1439,34 @@ ${
   });
 
   // ==========================================
-  // TOP POINTS Loyalty Engine API Routes
+  // TOP POINTS Loyalty Engine API Routes (Admin OR Verified Customer Scope)
   // ==========================================
 
-  app.get('/api/loyalty/ledger', (req, res) => {
+  app.get('/api/loyalty/ledger', async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { customerId, phone } = req.query;
     const target = (customerId as string) || (phone as string);
-    if (!isAdminRequest(req) && !target) {
-      return res.status(403).json({ error: 'مطلوب تحديد رقم هاتف العميل أو معرفه' });
+
+    const adminCheck = await isAdminOrFirebaseAdmin(req);
+    if (adminCheck.isAdmin) {
+      return res.json(db.getPointsLedger(target));
     }
-    const ledger = db.getPointsLedger(target);
+
+    const scope = extractVerifiedCustomerScope(req);
+    if (!scope) {
+      return res.status(401).json({
+        success: false,
+        error: 'غير مصرح لك. يرجى التحقق من رقم هاتفك أولاً لعرض سجل النقاط.',
+      });
+    }
+    if (target && !db.doesCustomerMatchTarget(scope, target)) {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح لك بالوصول إلى سجل نقاط عميل آخر.',
+      });
+    }
+
+    const ledger = db.getPointsLedger(scope.phoneClean);
     res.json(ledger);
   });
 
@@ -1270,48 +1522,188 @@ ${
     }
   });
 
-  app.get('/api/loyalty/redemptions', (req, res) => {
+  app.get('/api/loyalty/redemptions', async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { customerId, phone } = req.query;
     const target = (customerId as string) || (phone as string);
-    if (!isAdminRequest(req) && !target) {
-      return res.status(403).json({ error: 'مطلوب تحديد العميل' });
+
+    const adminCheck = await isAdminOrFirebaseAdmin(req);
+    if (adminCheck.isAdmin) {
+      return res.json(db.getRedemptions(target));
     }
-    const redemptions = db.getRedemptions(target);
+
+    const scope = extractVerifiedCustomerScope(req);
+    if (!scope) {
+      return res.status(401).json({
+        success: false,
+        error: 'غير مصرح لك. يرجى التحقق من رقم هاتفك أولاً لعرض سجل الاستبدال.',
+      });
+    }
+    if (target && !db.doesCustomerMatchTarget(scope, target)) {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح لك بعرض عمليات استبدال عميل آخر.',
+      });
+    }
+
+    const redemptions = db.getRedemptions(scope.phoneClean);
     res.json(redemptions);
   });
 
-  app.post('/api/loyalty/redemptions', (req, res) => {
-    const redemption = req.body;
-    if (!redemption || !redemption.rewardId || !redemption.customerId) {
-      return res.status(400).json({ error: 'بيانات الاستبدال غير مكتملة' });
+  app.post('/api/loyalty/redemptions', loyaltyWriteRateLimit, async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { rewardId, customerId, customerPhone } = req.body || {};
+    if (!rewardId || typeof rewardId !== 'string') {
+      return res.status(400).json({ error: 'معرف المكافأة مطلوب' });
     }
-    const saved = db.saveRedemption({
-      ...redemption,
-      id: redemption.id || `red-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      createdAt: redemption.createdAt || new Date().toISOString(),
+
+    const adminCheck = await isAdminOrFirebaseAdmin(req);
+    if (adminCheck.isAdmin) {
+      const target = String(customerId || customerPhone || '');
+      if (!target) {
+        return res.status(400).json({ error: 'بيانات العميل مطلوبة لإتمام الاستبدال' });
+      }
+      const result = db.redeemRewardAtomic({
+        customerIdOrPhone: target,
+        rewardId,
+        requestedByAdmin: true,
+      });
+      if (!result.success) {
+        return res.status(result.statusCode).json({ error: result.error });
+      }
+      return res.status(201).json(result.redemption);
+    }
+
+    const scope = extractVerifiedCustomerScope(req);
+    if (!scope) {
+      return res.status(401).json({
+        success: false,
+        error: 'غير مصرح لك. يرجى التحقق من رقم هاتفك أولاً لاستبدال المكافأة.',
+      });
+    }
+
+    const targetInput = String(customerId || customerPhone || '');
+    if (targetInput && !db.doesCustomerMatchTarget(scope, targetInput)) {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح لك باستبدال نقاط عميل آخر.',
+      });
+    }
+
+    const result = db.redeemRewardAtomic({
+      customerIdOrPhone: scope.phoneClean || scope.customerId || '',
+      rewardId,
+      requestedByAdmin: false,
     });
-    res.status(201).json(saved);
+    if (!result.success) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    return res.status(201).json(result.redemption);
   });
 
-  app.get('/api/loyalty/referrals', (req, res) => {
+  app.get('/api/loyalty/referrals', async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { code, phone } = req.query;
     const target = (code as string) || (phone as string);
-    if (!isAdminRequest(req) && !target) {
-      return res.status(403).json({ error: 'مطلوب كود الإحالة أو الهاتف' });
+
+    const adminCheck = await isAdminOrFirebaseAdmin(req);
+    if (adminCheck.isAdmin) {
+      return res.json(db.getReferrals(target));
     }
-    const referrals = db.getReferrals(target);
+
+    const scope = extractVerifiedCustomerScope(req);
+    if (!scope) {
+      return res.status(401).json({
+        success: false,
+        error: 'غير مصرح لك. يرجى التحقق من رقم هاتفك أولاً لعرض الإحالات.',
+      });
+    }
+
+    const callerCust = db.findCustomerByIdOrPhone(scope.phoneClean);
+    if (target) {
+      const cleanTargetCode = String(target).trim().toUpperCase();
+      const matchesCode = Boolean(
+        callerCust?.referralCode && callerCust.referralCode.trim().toUpperCase() === cleanTargetCode
+      );
+      if (!matchesCode && !db.doesCustomerMatchTarget(scope, target)) {
+        return res.status(403).json({
+          success: false,
+          error: 'غير مصرح لك بعرض إحالات عميل آخر.',
+        });
+      }
+    }
+
+    const referrals = db.getReferrals(callerCust?.referralCode || scope.phoneClean);
     res.json(referrals);
   });
 
-  app.post('/api/loyalty/referrals', (req, res) => {
-    const referral = req.body;
-    if (!referral || !referral.referrerCode || !referral.referredPhone) {
+  app.post('/api/loyalty/referrals', loyaltyWriteRateLimit, async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { referrerCode, referredPhone, referredName } = req.body || {};
+    if (!referrerCode || !referredPhone || typeof referrerCode !== 'string' || typeof referredPhone !== 'string') {
       return res.status(400).json({ error: 'بيانات الإحالة غير مكتملة' });
     }
+
+    const adminCheck = await isAdminOrFirebaseAdmin(req);
+    const scope = adminCheck.isAdmin ? null : extractVerifiedCustomerScope(req);
+    if (!adminCheck.isAdmin && !scope) {
+      return res.status(401).json({
+        success: false,
+        error: 'غير مصرح لك. يرجى التحقق من رقم هاتفك أولاً لتسجيل الإحالة.',
+      });
+    }
+
+    const cleanReferredPhone = cleanPhoneNumber(referredPhone);
+    if (!cleanReferredPhone || cleanReferredPhone.length < 6) {
+      return res.status(400).json({ error: 'رقم هاتف الصديق المدعو غير صالح' });
+    }
+
+    const cleanRefCode = referrerCode.trim().toUpperCase();
+    const customers = db.getCustomers();
+    const referrer = customers.find((c) => {
+      const code = (c.referralCode || '').trim().toUpperCase();
+      if (code && code === cleanRefCode) return true;
+      const phoneClean = cleanPhoneNumber(c.phone);
+      return Boolean(
+        phoneClean &&
+          (cleanRefCode.includes(phoneClean) || cleanRefCode.endsWith(phoneClean.slice(-4)))
+      );
+    });
+
+    if (!referrer) {
+      return res.status(404).json({ error: 'كود الإحالة غير صالح أو غير موجود' });
+    }
+
+    if (isPhoneMatching(referrer.phone, cleanReferredPhone)) {
+      return res.status(400).json({ error: 'لا يمكن إحالة نفسك' });
+    }
+
+    if (!adminCheck.isAdmin && scope) {
+      const callerIsReferrer = isPhoneMatching(referrer.phone, scope.phoneClean);
+      const callerIsReferred = isPhoneMatching(cleanReferredPhone, scope.phoneClean);
+      if (!callerIsReferrer && !callerIsReferred) {
+        return res.status(403).json({
+          error: 'غير مصرح لك بتسجيل إحالة لا تخص رقم هاتفك.',
+        });
+      }
+    }
+
+    const existing = db.getReferrals();
+    const alreadyReferred = existing.some((r) => isPhoneMatching(r.referredPhone, cleanReferredPhone));
+    if (alreadyReferred) {
+      return res.status(409).json({ error: 'تم تسجيل إحالة هذا الرقم مسبقاً' });
+    }
+
     const saved = db.saveReferral({
-      ...referral,
-      id: referral.id || `ref-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      createdAt: referral.createdAt || new Date().toISOString(),
+      id: `ref-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      referrerCustomerId: referrer.id,
+      referrerPhone: referrer.phone,
+      referrerName: referrer.name,
+      referrerCode: cleanRefCode,
+      referredPhone,
+      referredName: typeof referredName === 'string' && referredName.trim() ? referredName.trim().slice(0, 64) : 'صديق مدعو',
+      status: 'registered',
+      createdAt: new Date().toISOString(),
     });
     res.status(201).json(saved);
   });

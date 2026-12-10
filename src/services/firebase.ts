@@ -775,6 +775,15 @@ export async function waitForFirebaseAuthReady(timeoutMs = 2500): Promise<boolea
   return hasVerifiedFirebaseAdminAuth();
 }
 
+export async function getFirebaseAdminIdToken(): Promise<string | null> {
+  if (!hasVerifiedFirebaseAdminAuth() || !auth.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken();
+  } catch {
+    return null;
+  }
+}
+
 export async function signInAdminWithGoogle(): Promise<{
   email: string;
   name: string;

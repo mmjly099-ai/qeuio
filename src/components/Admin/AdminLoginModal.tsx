@@ -44,8 +44,8 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    if (cleanEmail !== 'mmjly099@gmail.com') {
-      setError('بيانات الدخول غير صحيحة أو غير مصرح بها.');
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('يرجى إدخال بريد إلكتروني صحيح.');
       return;
     }
 

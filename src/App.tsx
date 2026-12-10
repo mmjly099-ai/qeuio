@@ -190,7 +190,14 @@ export const App: React.FC = () => {
 
     if (adminUserRef.current) {
       TrackingAPI.ensureServerAdminSession()
-        .then(() => TrackingAPI.getAllShipments())
+        .then((verified) => {
+          if (!verified) {
+            setAdminUser(null);
+            return [];
+          }
+          setAdminUser(verified);
+          return TrackingAPI.getAllShipments();
+        })
         .then((shipmentsList) => {
           if (Array.isArray(shipmentsList) && shipmentsList.length > 0) {
             setAllShipments(shipmentsList);
