@@ -925,14 +925,14 @@ ${
   // Auto Transition Check & Advance (Admin-protected only)
   app.post('/api/shipments/auto-transition-check', requireAdminAuth, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const updatedCount = db.autoEvaluateAllShipments();
+    const updatedCount = db.autoEvaluateAllShipments(Date.now(), true);
     const shipments = db.getShipments();
     return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
   });
 
   app.get('/api/shipments/auto-transition-check', requireAdminAuth, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const updatedCount = db.autoEvaluateAllShipments();
+    const updatedCount = db.autoEvaluateAllShipments(Date.now(), true);
     const shipments = db.getShipments();
     return res.json({ success: true, updatedCount, evaluatedCount: shipments.length, shipments });
   });
@@ -1754,7 +1754,7 @@ async function start() {
   // Start periodic background auto-transition evaluator (every 20s)
   setInterval(() => {
     try {
-      serverDb.autoEvaluateAllShipments();
+      serverDb.autoEvaluateAllShipments(Date.now(), true);
     } catch (e) {
       console.error('Background auto-evaluate error:', e);
     }

@@ -169,6 +169,8 @@ export class ServerDatabase {
   private pgHydratingPromise: Promise<void> | null = null;
   private pgSyncChain: Promise<void> = Promise.resolve();
   private pgServerAuthConfig: ServerAuthConfigRecord | null = null;
+  private lastAutoEvaluateAt = 0;
+  private readonly autoEvalCooldownMs = 5000;
 
   constructor(customDbPath?: string) {
     this.allowCloudSql = !customDbPath;
@@ -559,12 +561,18 @@ export class ServerDatabase {
     this.scheduleCloudSqlPersist(data);
   }
 
-  public autoEvaluateAllShipments(nowTimestamp: number = Date.now()): number {
+  public autoEvaluateAllShipments(nowTimestamp?: number, force: boolean = false): number {
     if (!Array.isArray(this.data.shipments) || this.data.shipments.length === 0) {
       return 0;
     }
+    const explicitTimestamp = nowTimestamp !== undefined;
+    const effectiveNow = explicitTimestamp ? nowTimestamp : Date.now();
+    if (!force && !explicitTimestamp && effectiveNow - this.lastAutoEvaluateAt < this.autoEvalCooldownMs) {
+      return 0;
+    }
+    this.lastAutoEvaluateAt = effectiveNow;
     const prevShipments = this.data.shipments;
-    const evalRes = evaluateAllShipments(prevShipments, this.data.settings, nowTimestamp);
+    const evalRes = evaluateAllShipments(prevShipments, this.data.settings, effectiveNow);
     if (evalRes.updatedCount > 0) {
       const changedShipments: Shipment[] = [];
       for (let i = 0; i < evalRes.updatedShipments.length; i++) {
@@ -717,11 +725,13 @@ export class ServerDatabase {
       this.data.deletedShipmentIds = this.data.deletedShipmentIds.filter((id) => id !== normalizedShipment.id);
     }
     this.syncCustomersFromShipment(normalizedShipment);
+    this.lastAutoEvaluateAt = 0;
     this.saveData();
     return normalizedShipment;
   }
 
   public updateShipment(id: string, updates: Partial<Shipment>): Shipment | null {
+    this.lastAutoEvaluateAt = 0;
     const idx = this.data.shipments.findIndex((s) => s.id === id);
     if (idx === -1) {
       const deletedIds = this.getDeletedShipmentIds();
@@ -2310,6 +2320,7 @@ export class ServerDatabase {
       ...this.data.settings,
       ...settings,
     };
+    this.lastAutoEvaluateAt = 0;
     this.saveData();
     return this.data.settings;
   }

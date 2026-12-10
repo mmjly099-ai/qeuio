@@ -11,14 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon-64x64.png',
-          'apple-touch-icon.png',
-          'icon.svg',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
+        includeAssets: [],
         manifest: {
           id: '/',
           name: 'Darp - نظام تتبع الشحنات اللوجستي',
@@ -54,8 +47,15 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
+          globIgnores: [
+            '**/logo-original.png',
+            '**/official_logo.*',
+            '**/logo.jpg',
+            '**/icon.svg',
+            '**/server.cjs*',
+          ],
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
@@ -122,7 +122,7 @@ export default defineConfig(() => {
             },
             {
               // API GET requests cache with NetworkFirst (fall back to cache when offline)
-              urlPattern: /^\/api\/(shipments|settings|invoices|loyalty).*/i,
+              urlPattern: /^\/api\/(shipments|settings|loyalty).*/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'api-offline-cache',
@@ -153,6 +153,26 @@ export default defineConfig(() => {
       target: ['es2020', 'chrome80', 'safari14', 'edge88', 'firefox78'],
       cssTarget: ['chrome80', 'safari14', 'edge88', 'firefox78'],
       sourcemap: false,
+      chunkSizeWarningLimit: 650,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('firebase')) return 'vendor-firebase';
+            if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
+            if (id.includes('leaflet')) return 'vendor-map';
+            if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
+            if (id.includes('react-markdown') || id.includes('remark') || id.includes('unified') || id.includes('mdast') || id.includes('micromark')) {
+              return 'vendor-markdown';
+            }
+            if (id.includes('lucide-react')) return 'vendor-icons';
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('scheduler')) {
+              return 'vendor-react';
+            }
+            return undefined;
+          },
+        },
+      },
     },
     server: {
       // HMR is disabled in AI Studio cloud iframe environment per runtime constraints

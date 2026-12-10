@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import {
   Package,
   Clock,
@@ -64,19 +64,15 @@ import {
 import { TrackingAPI, cleanPhoneNumber } from '../../services/api';
 import { FirebaseStore } from '../../services/firebase';
 import { mergeShipmentsSafely } from '../../services/firestoreSyncHub';
-import {
-  exportFullFirestoreBackup,
-  runLimitedFirestoreReadChecks,
-  type BackupProgressEvent,
-  type FirestoreBackupRunResult,
-  type LimitedReadCheckReport,
+import type {
+  BackupProgressEvent,
+  FirestoreBackupRunResult,
+  LimitedReadCheckReport,
 } from '../../services/firestoreBackup';
-import {
-  buildFirestoreInvoiceCleanupPlanFromBackup,
-  executeFirestoreInvoiceCleanup,
-  type FirestoreInvoiceCleanupPlan,
-  type FirestoreInvoiceCleanupProgress,
-  type FirestoreInvoiceCleanupResult,
+import type {
+  FirestoreInvoiceCleanupPlan,
+  FirestoreInvoiceCleanupProgress,
+  FirestoreInvoiceCleanupResult,
 } from '../../services/firestoreInvoiceCleanup';
 import { LocalStore } from '../../services/storage';
 import {
@@ -90,16 +86,38 @@ import {
 import { formatArabicDateShort, formatArabicDate, getStatusDetails } from '../../utils/formatters';
 import { DEFAULT_STAGE_CONFIG } from '../../data/initialData';
 import { getStageIconComponent, getStageEmoji } from '../../utils/stageIcons';
-import { UpdateStageModal } from './UpdateStageModal';
-import { AddShipmentModal } from './AddShipmentModal';
-import { AddOrderModal } from './AddOrderModal';
-import { EditShipmentModal } from './EditShipmentModal';
-import { DeleteShipmentModal } from './DeleteShipmentModal';
-import { ConsolidatedCustomersModal } from './ConsolidatedCustomersModal';
-import { CustomerRecordModal } from './CustomerRecordModal';
-import { AddCustomerModal } from './AddCustomerModal';
-import { ShipmentAnalyticsReports } from './ShipmentAnalyticsReports';
-import { SystemStressTestModal } from './SystemStressTestModal';
+import { LazyViewFallback } from '../LazyViewFallback';
+
+const UpdateStageModal = lazy(() =>
+  import('./UpdateStageModal').then((m) => ({ default: m.UpdateStageModal }))
+);
+const AddShipmentModal = lazy(() =>
+  import('./AddShipmentModal').then((m) => ({ default: m.AddShipmentModal }))
+);
+const AddOrderModal = lazy(() =>
+  import('./AddOrderModal').then((m) => ({ default: m.AddOrderModal }))
+);
+const EditShipmentModal = lazy(() =>
+  import('./EditShipmentModal').then((m) => ({ default: m.EditShipmentModal }))
+);
+const DeleteShipmentModal = lazy(() =>
+  import('./DeleteShipmentModal').then((m) => ({ default: m.DeleteShipmentModal }))
+);
+const ConsolidatedCustomersModal = lazy(() =>
+  import('./ConsolidatedCustomersModal').then((m) => ({ default: m.ConsolidatedCustomersModal }))
+);
+const CustomerRecordModal = lazy(() =>
+  import('./CustomerRecordModal').then((m) => ({ default: m.CustomerRecordModal }))
+);
+const AddCustomerModal = lazy(() =>
+  import('./AddCustomerModal').then((m) => ({ default: m.AddCustomerModal }))
+);
+const ShipmentAnalyticsReports = lazy(() =>
+  import('./ShipmentAnalyticsReports').then((m) => ({ default: m.ShipmentAnalyticsReports }))
+);
+const SystemStressTestModal = lazy(() =>
+  import('./SystemStressTestModal').then((m) => ({ default: m.SystemStressTestModal }))
+);
 
 interface AdminDashboardProps {
   currentUser: AdminUser;
@@ -311,6 +329,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsRunningLimitedReadCheck(true);
     setFirestoreBackupError(null);
     try {
+      const { runLimitedFirestoreReadChecks } = await import('../../services/firestoreBackup');
       const report = await runLimitedFirestoreReadChecks({ pageSize: 3 });
       setLimitedReadReport(report);
       if (report.allPassed && report.authDiagnostic.isEligibleForAdminRules) {
@@ -347,6 +366,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setFirestoreBackupError(null);
     setFirestoreBackupProgress(null);
     try {
+      const { runLimitedFirestoreReadChecks, exportFullFirestoreBackup } = await import(
+        '../../services/firestoreBackup'
+      );
       // Phase A.1 gate: always run limited read checks first; stop immediately if any check fails
       const precheck = await runLimitedFirestoreReadChecks({ pageSize: 3 });
       setLimitedReadReport(precheck);
@@ -395,7 +417,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleBuildInvoiceCleanupDryRun = () => {
+  const handleBuildInvoiceCleanupDryRun = async () => {
     if (
       !firestoreBackupResult ||
       !firestoreBackupResult.manifest.isComplete ||
@@ -405,6 +427,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
     try {
+      const { buildFirestoreInvoiceCleanupPlanFromBackup } = await import(
+        '../../services/firestoreInvoiceCleanup'
+      );
       const payload = JSON.parse(firestoreBackupResult.backupJson);
       const plan = buildFirestoreInvoiceCleanupPlanFromBackup(
         payload,
@@ -429,6 +454,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setIsRunningInvoiceCleanup(true);
     setInvoiceCleanupProgress(null);
     try {
+      const { executeFirestoreInvoiceCleanup } = await import(
+        '../../services/firestoreInvoiceCleanup'
+      );
       const res = await executeFirestoreInvoiceCleanup(invoiceCleanupPlan, {
         batchSize: 10,
         delayBetweenBatchesMs: 350,
@@ -2395,9 +2423,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* TAB: REPORTS & ANALYTICS VISUALIZER (Recharts) */}
+      {/* TAB: REPORTS & ANALYTICS VISUALIZER (Recharts, Lazy-loaded) */}
       {activeTab === 'reports' && (
-        <ShipmentAnalyticsReports shipments={shipments} />
+        <Suspense fallback={<LazyViewFallback label="جاري تحميل تقارير وتحليلات الشحن..." />}>
+          <ShipmentAnalyticsReports shipments={shipments} />
+        </Suspense>
       )}
 
       {/* TAB 2: CUSTOMERS RECORDS */}
@@ -3512,214 +3542,246 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {/* Update Stage Modal with Confirmation */}
-      <UpdateStageModal
-        isOpen={!!stageModalShipment}
-        onClose={() => setStageModalShipment(null)}
-        shipment={stageModalShipment}
-        onConfirmUpdate={handleStageUpdate}
-        onRevertPreviousStage={handleRevertPreviousStage}
-      />
+      {!!stageModalShipment && (
+        <Suspense fallback={null}>
+          <UpdateStageModal
+            isOpen={!!stageModalShipment}
+            onClose={() => setStageModalShipment(null)}
+            shipment={stageModalShipment}
+            onConfirmUpdate={handleStageUpdate}
+            onRevertPreviousStage={handleRevertPreviousStage}
+          />
+        </Suspense>
+      )}
 
       {/* Add Shipment Modal */}
-      <AddShipmentModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
-        onAddShipment={handleAddShipment}
-        savedCustomers={customersList}
-      />
+      {isAddModalOpen && (
+        <Suspense fallback={null}>
+          <AddShipmentModal
+            isOpen={isAddModalOpen}
+            onClose={() => setIsAddModalOpen(false)}
+            onAddShipment={handleAddShipment}
+            savedCustomers={customersList}
+          />
+        </Suspense>
+      )}
 
-      {/* Add Order Modal (Matching screenshot with order details, original price, website, commission, etc.) */}
-      <AddOrderModal
-        isOpen={isAddOrderModalOpen}
-        onClose={() => setIsAddOrderModalOpen(false)}
-        onAddOrder={handleAddShipment}
-        savedCustomers={customersList}
-        onOpenAddCustomer={() => {
-          setIsAddOrderModalOpen(false);
-          setIsAddCustomerModalOpen(true);
-        }}
-      />
+      {/* Add Order Modal */}
+      {isAddOrderModalOpen && (
+        <Suspense fallback={null}>
+          <AddOrderModal
+            isOpen={isAddOrderModalOpen}
+            onClose={() => setIsAddOrderModalOpen(false)}
+            onAddOrder={handleAddShipment}
+            savedCustomers={customersList}
+            onOpenAddCustomer={() => {
+              setIsAddOrderModalOpen(false);
+              setIsAddCustomerModalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Edit Shipment Modal */}
-      <EditShipmentModal
-        isOpen={!!editModalShipment}
-        onClose={() => setEditModalShipment(null)}
-        shipment={editModalShipment}
-        onUpdateShipment={handleEditShipment}
-      />
+      {!!editModalShipment && (
+        <Suspense fallback={null}>
+          <EditShipmentModal
+            isOpen={!!editModalShipment}
+            onClose={() => setEditModalShipment(null)}
+            shipment={editModalShipment}
+            onUpdateShipment={handleEditShipment}
+          />
+        </Suspense>
+      )}
 
       {/* Consolidated Customers Management Modal */}
-      <ConsolidatedCustomersModal
-        shipment={consolidatedModalShipment}
-        onClose={() => setConsolidatedModalShipment(null)}
-        savedCustomers={customersList}
-        currentUser={currentUser}
-        onShipmentUpdated={(updated) => {
-          LocalStore.saveShipment(updated);
-          setShipments((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-          setConsolidatedModalShipment(updated);
-          // ⚡ Sync full customer details into customersList optimistically for 0ms latency
-          setCustomersList((prev) => {
-            const prevMap = new Map(prev.map((c) => [c.phone, c]));
-            if (updated.phone && updated.customerName) {
-              const existingPrimary = prevMap.get(updated.phone);
-              prevMap.set(updated.phone, {
-                ...(existingPrimary || {}),
-                id: updated.customerId || existingPrimary?.id || `cust-${updated.phone.replace(/\D/g, '').slice(-6)}`,
-                name: updated.customerName,
-                phone: updated.phone,
-                address: updated.orderLocation || updated.destination || existingPrimary?.address || '',
-                orderLocation: updated.orderLocation || existingPrimary?.orderLocation,
-                shipmentSource: updated.shipmentSource || updated.orderWebsite || existingPrimary?.shipmentSource,
-                notes: updated.notes ?? existingPrimary?.notes,
-                createdAt: existingPrimary?.createdAt || updated.createdAt || new Date().toISOString(),
-                lastShipment: updated.trackingNumber,
-                totalShipments: existingPrimary?.totalShipments || 1,
-                totalAmount: updated.totalAmount ?? existingPrimary?.totalAmount ?? 0,
-                totalPaid: updated.paidAmount ?? existingPrimary?.totalPaid ?? 0,
-                totalRemaining: updated.remainingAmount ?? existingPrimary?.totalRemaining ?? 0,
+      {!!consolidatedModalShipment && (
+        <Suspense fallback={null}>
+          <ConsolidatedCustomersModal
+            shipment={consolidatedModalShipment}
+            onClose={() => setConsolidatedModalShipment(null)}
+            savedCustomers={customersList}
+            currentUser={currentUser}
+            onShipmentUpdated={(updated) => {
+              LocalStore.saveShipment(updated);
+              setShipments((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+              setConsolidatedModalShipment(updated);
+              // ⚡ Sync full customer details into customersList optimistically for 0ms latency
+              setCustomersList((prev) => {
+                const prevMap = new Map(prev.map((c) => [c.phone, c]));
+                if (updated.phone && updated.customerName) {
+                  const existingPrimary = prevMap.get(updated.phone);
+                  prevMap.set(updated.phone, {
+                    ...(existingPrimary || {}),
+                    id: updated.customerId || existingPrimary?.id || `cust-${updated.phone.replace(/\D/g, '').slice(-6)}`,
+                    name: updated.customerName,
+                    phone: updated.phone,
+                    address: updated.orderLocation || updated.destination || existingPrimary?.address || '',
+                    orderLocation: updated.orderLocation || existingPrimary?.orderLocation,
+                    shipmentSource: updated.shipmentSource || updated.orderWebsite || existingPrimary?.shipmentSource,
+                    notes: updated.notes ?? existingPrimary?.notes,
+                    createdAt: existingPrimary?.createdAt || updated.createdAt || new Date().toISOString(),
+                    lastShipment: updated.trackingNumber,
+                    totalShipments: existingPrimary?.totalShipments || 1,
+                    totalAmount: updated.totalAmount ?? existingPrimary?.totalAmount ?? 0,
+                    totalPaid: updated.paidAmount ?? existingPrimary?.totalPaid ?? 0,
+                    totalRemaining: updated.remainingAmount ?? existingPrimary?.totalRemaining ?? 0,
+                  });
+                }
+                for (const ac of updated.additionalCustomers || []) {
+                  if (ac.phone) {
+                    const existingSub = prevMap.get(ac.phone);
+                    prevMap.set(ac.phone, {
+                      ...(existingSub || {}),
+                      id: ac.id,
+                      name: ac.name,
+                      phone: ac.phone,
+                      address: ac.orderLocation || ac.deliveryAddress || updated.destination || existingSub?.address || '',
+                      orderLocation: ac.orderLocation || ac.deliveryAddress || existingSub?.orderLocation,
+                      shipmentSource: ac.shipmentSource || ac.orderWebsite || existingSub?.shipmentSource,
+                      notes: ac.notes ?? existingSub?.notes,
+                      createdAt: existingSub?.createdAt || new Date().toISOString(),
+                      lastShipment: updated.trackingNumber,
+                      totalShipments: existingSub?.totalShipments || 1,
+                      totalAmount: ac.totalAmount ?? existingSub?.totalAmount ?? 0,
+                      totalPaid: ac.paidAmount ?? existingSub?.totalPaid ?? 0,
+                      totalRemaining: ac.remainingAmount ?? existingSub?.totalRemaining ?? 0,
+                    });
+                  }
+                }
+                return Array.from(prevMap.values());
               });
-            }
-            for (const ac of updated.additionalCustomers || []) {
-              if (ac.phone) {
-                const existingSub = prevMap.get(ac.phone);
-                prevMap.set(ac.phone, {
-                  ...(existingSub || {}),
-                  id: ac.id,
-                  name: ac.name,
-                  phone: ac.phone,
-                  address: ac.orderLocation || ac.deliveryAddress || updated.destination || existingSub?.address || '',
-                  orderLocation: ac.orderLocation || ac.deliveryAddress || existingSub?.orderLocation,
-                  shipmentSource: ac.shipmentSource || ac.orderWebsite || existingSub?.shipmentSource,
-                  notes: ac.notes ?? existingSub?.notes,
-                  createdAt: existingSub?.createdAt || new Date().toISOString(),
-                  lastShipment: updated.trackingNumber,
-                  totalShipments: existingSub?.totalShipments || 1,
-                  totalAmount: ac.totalAmount ?? existingSub?.totalAmount ?? 0,
-                  totalPaid: ac.paidAmount ?? existingSub?.totalPaid ?? 0,
-                  totalRemaining: ac.remainingAmount ?? existingSub?.totalRemaining ?? 0,
-                });
-              }
-            }
-            return Array.from(prevMap.values());
-          });
-        }}
-        onViewAsCustomer={onViewShipmentAsCustomer}
-      />
+            }}
+            onViewAsCustomer={onViewShipmentAsCustomer}
+          />
+        </Suspense>
+      )}
 
       {/* Add New Customer Directly to Database Modal */}
-      <AddCustomerModal
-        isOpen={isAddCustomerModalOpen}
-        onClose={() => setIsAddCustomerModalOpen(false)}
-        activeShipments={shipments}
-        onCustomerAdded={async (newCust, targetShipmentId) => {
-          setCustomersList((prev) => {
-            const cleanTarget = cleanPhoneNumber(newCust.phone);
-            const existsIdx = prev.findIndex(
-              (c) => c.id === newCust.id || (cleanTarget && cleanPhoneNumber(c.phone) === cleanTarget)
-            );
-            if (existsIdx >= 0) {
-              const updated = [...prev];
-              updated[existsIdx] = { ...updated[existsIdx], ...newCust };
-              return updated;
-            }
-            return [newCust, ...prev];
-          });
-          if (targetShipmentId) {
-            const targetShip =
-              shipments.find((s) => s.id === targetShipmentId) ||
-              LocalStore.getShipments().find((s) => s.id === targetShipmentId);
-            if (!targetShip) {
-              showToast('تعذر العثور على الشحنة المستهدفة لإدخال العميل', 'error');
-              return;
-            }
-
-            const nowIso = new Date().toISOString();
-            const existingList = targetShip.additionalCustomers || [];
-            const custLoc = newCust.orderLocation || newCust.address || targetShip.destination;
-            const newAddition: ShipmentCustomer = {
-              id: `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: newCust.name,
-              phone: newCust.phone,
-              orderLocation: newCust.orderLocation || newCust.address || undefined,
-              deliveryAddress: newCust.orderLocation || newCust.address || undefined,
-              shipmentSource: newCust.shipmentSource || 'SHEIN',
-              orderWebsite: newCust.shipmentSource || 'SHEIN',
-              packageDetails: newCust.notes || newCust.address || undefined,
-              notes: newCust.notes || undefined,
-              currentStageNumber: 1,
-              currentStage: 'تجهيز الطلب',
-              status: 'current',
-              isDelivered: false,
-              isStageCustomized: targetShip.currentStageNumber !== 1,
-              excludeFromAutoSync: targetShip.currentStageNumber !== 1,
-              excludeReason: targetShip.currentStageNumber !== 1 ? 'مرحلة مخصصة عند الإضافة (#1)' : undefined,
-              stages: buildCustomerStagesFromStageNumber(
-                targetShip.stages,
-                1,
-                'current',
-                undefined,
-                nowIso,
-                targetShip.origin,
-                custLoc,
-                false
-              ),
-              updatedAt: nowIso,
-            };
-
-            const nextList = [...existingList, newAddition];
-            const optimisticShipment: Shipment = {
-              ...targetShip,
-              additionalCustomers: nextList,
-              updatedAt: nowIso,
-            };
-
-            LocalStore.saveShipment(optimisticShipment);
-            setShipments((prev) => prev.map((s) => (s.id === targetShipmentId ? optimisticShipment : s)));
-            setConsolidatedModalShipment((prev) => (prev && prev.id === targetShipmentId ? optimisticShipment : prev));
-
-            try {
-              const savedShipment = await TrackingAPI.updateShipment(targetShipmentId, {
-                additionalCustomers: nextList,
-                trackingNumber: targetShip.trackingNumber,
-                customerName: targetShip.customerName,
-                phone: targetShip.phone,
+      {isAddCustomerModalOpen && (
+        <Suspense fallback={null}>
+          <AddCustomerModal
+            isOpen={isAddCustomerModalOpen}
+            onClose={() => setIsAddCustomerModalOpen(false)}
+            activeShipments={shipments}
+            onCustomerAdded={async (newCust, targetShipmentId) => {
+              setCustomersList((prev) => {
+                const cleanTarget = cleanPhoneNumber(newCust.phone);
+                const existsIdx = prev.findIndex(
+                  (c) => c.id === newCust.id || (cleanTarget && cleanPhoneNumber(c.phone) === cleanTarget)
+                );
+                if (existsIdx >= 0) {
+                  const updated = [...prev];
+                  updated[existsIdx] = { ...updated[existsIdx], ...newCust };
+                  return updated;
+                }
+                return [newCust, ...prev];
               });
-              LocalStore.saveShipment(savedShipment);
-              setShipments((prev) => prev.map((s) => (s.id === targetShipmentId ? savedShipment : s)));
-              setConsolidatedModalShipment((prev) => (prev && prev.id === targetShipmentId ? savedShipment : prev));
-              showToast(`تم إدخال العميل (${newCust.name}) إلى الشحنة (${targetShip.trackingNumber}) بنجاح`, 'success');
-            } catch (err: any) {
-              console.error('Failed to attach customer to shipment:', err);
-              showToast(err?.message || 'حدث خطأ أثناء إدخال العميل في الشحنة على الخادم', 'error');
-            }
-          }
-        }}
-      />
+              if (targetShipmentId) {
+                const targetShip =
+                  shipments.find((s) => s.id === targetShipmentId) ||
+                  LocalStore.getShipments().find((s) => s.id === targetShipmentId);
+                if (!targetShip) {
+                  showToast('تعذر العثور على الشحنة المستهدفة لإدخال العميل', 'error');
+                  return;
+                }
+
+                const nowIso = new Date().toISOString();
+                const existingList = targetShip.additionalCustomers || [];
+                const custLoc = newCust.orderLocation || newCust.address || targetShip.destination;
+                const newAddition: ShipmentCustomer = {
+                  id: `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  name: newCust.name,
+                  phone: newCust.phone,
+                  orderLocation: newCust.orderLocation || newCust.address || undefined,
+                  deliveryAddress: newCust.orderLocation || newCust.address || undefined,
+                  shipmentSource: newCust.shipmentSource || 'SHEIN',
+                  orderWebsite: newCust.shipmentSource || 'SHEIN',
+                  packageDetails: newCust.notes || newCust.address || undefined,
+                  notes: newCust.notes || undefined,
+                  currentStageNumber: 1,
+                  currentStage: 'تجهيز الطلب',
+                  status: 'current',
+                  isDelivered: false,
+                  isStageCustomized: targetShip.currentStageNumber !== 1,
+                  excludeFromAutoSync: targetShip.currentStageNumber !== 1,
+                  excludeReason: targetShip.currentStageNumber !== 1 ? 'مرحلة مخصصة عند الإضافة (#1)' : undefined,
+                  stages: buildCustomerStagesFromStageNumber(
+                    targetShip.stages,
+                    1,
+                    'current',
+                    undefined,
+                    nowIso,
+                    targetShip.origin,
+                    custLoc,
+                    false
+                  ),
+                  updatedAt: nowIso,
+                };
+
+                const nextList = [...existingList, newAddition];
+                const optimisticShipment: Shipment = {
+                  ...targetShip,
+                  additionalCustomers: nextList,
+                  updatedAt: nowIso,
+                };
+
+                LocalStore.saveShipment(optimisticShipment);
+                setShipments((prev) => prev.map((s) => (s.id === targetShipmentId ? optimisticShipment : s)));
+                setConsolidatedModalShipment((prev) => (prev && prev.id === targetShipmentId ? optimisticShipment : prev));
+
+                try {
+                  const savedShipment = await TrackingAPI.updateShipment(targetShipmentId, {
+                    additionalCustomers: nextList,
+                    trackingNumber: targetShip.trackingNumber,
+                    customerName: targetShip.customerName,
+                    phone: targetShip.phone,
+                  });
+                  LocalStore.saveShipment(savedShipment);
+                  setShipments((prev) => prev.map((s) => (s.id === targetShipmentId ? savedShipment : s)));
+                  setConsolidatedModalShipment((prev) => (prev && prev.id === targetShipmentId ? savedShipment : prev));
+                  showToast(`تم إدخال العميل (${newCust.name}) إلى الشحنة (${targetShip.trackingNumber}) بنجاح`, 'success');
+                } catch (err: any) {
+                  console.error('Failed to attach customer to shipment:', err);
+                  showToast(err?.message || 'حدث خطأ أثناء إدخال العميل في الشحنة على الخادم', 'error');
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Customer Record Drawer / Modal */}
-      <CustomerRecordModal
-        customer={activeCustomerRecord}
-        isOpen={!!activeCustomerRecord}
-        onClose={() => setActiveCustomerRecord(null)}
-        onOpenShipment={onViewShipmentAsCustomer}
-      />
+      {!!activeCustomerRecord && (
+        <Suspense fallback={null}>
+          <CustomerRecordModal
+            customer={activeCustomerRecord}
+            isOpen={!!activeCustomerRecord}
+            onClose={() => setActiveCustomerRecord(null)}
+            onOpenShipment={onViewShipmentAsCustomer}
+          />
+        </Suspense>
+      )}
 
       {/* Delete Shipment Modal (Single and Batch) */}
-      <DeleteShipmentModal
-        isOpen={!!deleteModalShipment || isBatchDeleteModalOpen}
-        onClose={() => {
-          setDeleteModalShipment(null);
-          setIsBatchDeleteModalOpen(false);
-        }}
-        shipment={deleteModalShipment}
-        batchShipments={
-          isBatchDeleteModalOpen
-            ? shipments.filter((s) => selectedShipmentIds.has(s.id))
-            : undefined
-        }
-        onConfirmDelete={handleConfirmDelete}
-      />
+      {(!!deleteModalShipment || isBatchDeleteModalOpen) && (
+        <Suspense fallback={null}>
+          <DeleteShipmentModal
+            isOpen={!!deleteModalShipment || isBatchDeleteModalOpen}
+            onClose={() => {
+              setDeleteModalShipment(null);
+              setIsBatchDeleteModalOpen(false);
+            }}
+            shipment={deleteModalShipment}
+            batchShipments={
+              isBatchDeleteModalOpen
+                ? shipments.filter((s) => selectedShipmentIds.has(s.id))
+                : undefined
+            }
+            onConfirmDelete={handleConfirmDelete}
+          />
+        </Suspense>
+      )}
 
       {/* Delete Customer Confirmation Modal */}
       {customerToDelete && (
@@ -3759,11 +3821,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* System Concurrency & Stress Test Modal (فحص سرعة وضغط السيرفر لـ 100+ عميل) */}
-      <SystemStressTestModal
-        isOpen={isStressTestModalOpen}
-        onClose={() => setIsStressTestModalOpen(false)}
-      />
+      {/* System Concurrency & Stress Test Modal */}
+      {isStressTestModalOpen && (
+        <Suspense fallback={null}>
+          <SystemStressTestModal
+            isOpen={isStressTestModalOpen}
+            onClose={() => setIsStressTestModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Floating Admin Toast Notification */}
       {adminToast && (

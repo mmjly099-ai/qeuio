@@ -74,9 +74,20 @@ const getStoredAdminHeaders = (extra: Record<string, string> = {}): Record<strin
   return headers;
 };
 
+let sessionStorageInitialized = false;
+let lastNormalizedShipmentsRaw: string | null = null;
+
 // Initialize default storage data
 export function initializeStorage() {
   if (typeof window === 'undefined') return;
+  const isVitest = typeof import.meta !== 'undefined' && Boolean((import.meta as any).env?.VITEST);
+  if (
+    sessionStorageInitialized &&
+    !isVitest &&
+    localStorage.getItem(STORAGE_KEYS.SETTINGS) !== null
+  ) {
+    return;
+  }
 
   try {
     // B4-A: Always purge legacy invoice keys from browser localStorage
@@ -220,6 +231,7 @@ export function initializeStorage() {
       }
     }
   } catch {}
+  sessionStorageInitialized = true;
   } catch (err) {
     console.warn('Storage initialization notice:', err);
   }
@@ -285,6 +297,10 @@ export const LocalStore = {
         shipments = shipments.filter((s) => !deletedIds.has(s.id));
       }
 
+      if (data && data === lastNormalizedShipmentsRaw && deletedIds.size === 0) {
+        return shipments;
+      }
+
       const SANAA_LOCATION =
         '85W9+HHC قاعة قصر العامرية، مديرية معين، صنعاء، شارع الستين - عصر - جوار ال حسين للحديد - خلف، صنعاء، اليمن';
 
@@ -321,7 +337,11 @@ export const LocalStore = {
       });
 
       if (hasUpdates) {
-        localStorage.setItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(shipments));
+        const nextJson = JSON.stringify(shipments);
+        localStorage.setItem(STORAGE_KEYS.SHIPMENTS, nextJson);
+        lastNormalizedShipmentsRaw = nextJson;
+      } else if (data) {
+        lastNormalizedShipmentsRaw = data;
       }
 
       return shipments;
@@ -335,8 +355,17 @@ export const LocalStore = {
     const valid = Array.isArray(shipments)
       ? stripInvoiceFieldsFromShipments(shipments.filter((s) => !deletedIds.has(s.id)))
       : [];
-    const res = safeLocalStorageSetItem(STORAGE_KEYS.SHIPMENTS, JSON.stringify(valid));
-    if (!res.ok && res.error) {
+    const serialized = JSON.stringify(valid);
+    try {
+      if (localStorage.getItem(STORAGE_KEYS.SHIPMENTS) === serialized) {
+        lastNormalizedShipmentsRaw = serialized;
+        return;
+      }
+    } catch {}
+    const res = safeLocalStorageSetItem(STORAGE_KEYS.SHIPMENTS, serialized);
+    if (res.ok) {
+      lastNormalizedShipmentsRaw = serialized;
+    } else if (res.error) {
       console.warn('LocalStorage quota exceeded while caching shipments:', res.error);
     }
   },

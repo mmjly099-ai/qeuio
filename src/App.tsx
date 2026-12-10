@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Package,
@@ -25,20 +25,43 @@ import { BottomNavigation, BottomNavTabType } from './components/BottomNavigatio
 import { TrackingSearch } from './components/TrackingSearch';
 import { ShipmentHeader } from './components/ShipmentHeader';
 import { ProgressSection } from './components/ProgressSection';
-import { RouteMap } from './components/RouteMap';
 import { JourneyStations } from './components/JourneyStations';
 import { Timeline } from './components/Timeline';
 import { ShipmentEventHistory } from './components/ShipmentEventHistory';
-import { MyShipmentsView } from './components/MyShipments/MyShipmentsView';
-import { CustomerServiceView } from './components/CustomerService/CustomerServiceView';
-import { NotificationsModal } from './components/NotificationsModal';
-import { AIAssistantModal } from './components/AIAssistantModal';
-import { ExpediteShipmentModal } from './components/ExpediteShipmentModal';
-import { AdminLoginModal } from './components/Admin/AdminLoginModal';
-import { AdminDashboard } from './components/Admin/AdminDashboard';
-import { SystemGuideModal } from './components/SystemGuideModal';
+import { SystemGuideModalPropsFallback, LazyViewFallback } from './components/LazyViewFallback';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { ShipmentDetailsSkeleton } from './components/Skeletons/ShipmentDetailsSkeleton';
+
+// B2 Code Splitting: Load heavy views, Leaflet map, Recharts admin dashboard & modals on demand
+const RouteMap = lazy(() =>
+  import('./components/RouteMap').then((m) => ({ default: m.RouteMap }))
+);
+const MyShipmentsView = lazy(() =>
+  import('./components/MyShipments/MyShipmentsView').then((m) => ({ default: m.MyShipmentsView }))
+);
+const CustomerServiceView = lazy(() =>
+  import('./components/CustomerService/CustomerServiceView').then((m) => ({
+    default: m.CustomerServiceView,
+  }))
+);
+const NotificationsModal = lazy(() =>
+  import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
+);
+const AIAssistantModal = lazy(() =>
+  import('./components/AIAssistantModal').then((m) => ({ default: m.AIAssistantModal }))
+);
+const ExpediteShipmentModal = lazy(() =>
+  import('./components/ExpediteShipmentModal').then((m) => ({ default: m.ExpediteShipmentModal }))
+);
+const AdminLoginModal = lazy(() =>
+  import('./components/Admin/AdminLoginModal').then((m) => ({ default: m.AdminLoginModal }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/Admin/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const SystemGuideModal = lazy(() =>
+  import('./components/SystemGuideModal').then((m) => ({ default: m.SystemGuideModal }))
+);
 import { TrackingAPI, cleanPhoneNumber, isPhoneMatching } from './services/api';
 import { FirebaseStore } from './services/firebase';
 import {
@@ -125,11 +148,18 @@ export const App: React.FC = () => {
   // Modals & States
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isAIAssistantOpen, setIsAIAssistantOpen] = useState(false);
+  const [hasOpenedAI, setHasOpenedAI] = useState(false);
   const [isExpediteModalOpen, setIsExpediteModalOpen] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshFeedback, setRefreshFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isAIAssistantOpen && !hasOpenedAI) {
+      setHasOpenedAI(true);
+    }
+  }, [isAIAssistantOpen, hasOpenedAI]);
 
   // Secret footer multiple-taps detection to open admin login
   const footerClicksRef = useRef<number[]>([]);
@@ -173,6 +203,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     currentViewRef.current = currentView;
   }, [currentView]);
+
+  const activeShipmentRef = useRef(activeShipment);
+  useEffect(() => {
+    activeShipmentRef.current = activeShipment;
+  }, [activeShipment]);
 
   // Initial Load: Fast Non-Blocking Parallel Background Synchronization (Admin-gated for full dataset)
   useEffect(() => {
@@ -413,6 +448,9 @@ export const App: React.FC = () => {
     }
 
     const checkCurrentShipment = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       const currentSettings = LocalStore.getSettings() || undefined;
       const res = evaluateShipmentStatus(activeShipment, currentSettings);
       if (res.hasChanged) {
@@ -525,11 +563,14 @@ export const App: React.FC = () => {
 
     handleUrlRoute();
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Secret owner shortcut: Ctrl+Shift+A or Alt+A opens Admin Login
-      if ((e.ctrlKey && e.shiftKey && (e.key === 'A' || e.key === 'a')) || (e.altKey && (e.key === 'A' || e.key === 'a' || e.key === 'ش'))) {
+      // Secret owner shortcut: Ctrl+Shift+A / Cmd+Shift+A / Alt+A opens Admin Login
+      if (
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'A' || e.key === 'a')) ||
+        (e.altKey && (e.key === 'A' || e.key === 'a' || e.key === 'ش'))
+      ) {
         e.preventDefault();
-        const currentAdmin = TrackingAPI.getCurrentAdmin();
-        if (currentAdmin && currentAdmin.email?.toLowerCase() === 'mmjly099@gmail.com') {
+        const currentAdmin = adminUserRef.current || TrackingAPI.getCurrentAdmin();
+        if (currentAdmin) {
           setCurrentView('admin');
           window.scrollTo(0, 0);
         } else {
@@ -548,9 +589,10 @@ export const App: React.FC = () => {
   }, []);
 
   // Active shipment detail refresh pulse (60s when visible, throttled on focus)
-  // Only polls while a shipment detail view is active; avoids duplicating auto-transition checks.
+  // Keyed on activeShipment?.id (not object ref) so updates don't reset the throttle window.
   useEffect(() => {
-    if (!activeShipment) {
+    const activeId = activeShipment?.id;
+    if (!activeId) {
       return;
     }
     let lastSyncAt = 0;
@@ -558,7 +600,8 @@ export const App: React.FC = () => {
     const MIN_GAP_MS = 15000;
 
     const syncShipments = async () => {
-      if (inFlight) return;
+      const currentShip = activeShipmentRef.current;
+      if (!currentShip || inFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
       if (now - lastSyncAt < MIN_GAP_MS) return;
@@ -567,31 +610,31 @@ export const App: React.FC = () => {
 
       try {
         if (adminUserRef.current) {
-          const fresh = await TrackingAPI.getShipmentById(activeShipment.id);
+          const fresh = await TrackingAPI.getShipmentById(currentShip.id);
           if (
             fresh &&
-            (fresh.currentStageNumber !== activeShipment.currentStageNumber ||
-              fresh.status !== activeShipment.status ||
-              fresh.updatedAt !== activeShipment.updatedAt ||
-              JSON.stringify(fresh.additionalCustomers) !== JSON.stringify(activeShipment.additionalCustomers))
+            (fresh.currentStageNumber !== currentShip.currentStageNumber ||
+              fresh.status !== currentShip.status ||
+              fresh.updatedAt !== currentShip.updatedAt ||
+              JSON.stringify(fresh.additionalCustomers) !== JSON.stringify(currentShip.additionalCustomers))
           ) {
             setActiveShipment(fresh);
             const evts = await TrackingAPI.getEvents(fresh.id);
             setActiveEvents(evts);
           }
         } else {
-          const scopePhone = matchedCustomer?.phone || activeShipment.phone || customerPhoneRef.current;
+          const scopePhone = matchedCustomer?.phone || currentShip.phone || customerPhoneRef.current;
           if (scopePhone) {
-            const verifyRes = await TrackingAPI.verifyShipment(activeShipment.trackingNumber, scopePhone, {
-              orderId: matchedCustomer?.orderId || activeShipment.orderId,
-              customerId: matchedCustomer?.id || activeShipment.customerId,
+            const verifyRes = await TrackingAPI.verifyShipment(currentShip.trackingNumber, scopePhone, {
+              orderId: matchedCustomer?.orderId || currentShip.orderId,
+              customerId: matchedCustomer?.id || currentShip.customerId,
             });
             if (verifyRes.success && verifyRes.shipment) {
               const fresh = verifyRes.shipment;
               if (
-                fresh.currentStageNumber !== activeShipment.currentStageNumber ||
-                fresh.status !== activeShipment.status ||
-                fresh.updatedAt !== activeShipment.updatedAt
+                fresh.currentStageNumber !== currentShip.currentStageNumber ||
+                fresh.status !== currentShip.status ||
+                fresh.updatedAt !== currentShip.updatedAt
               ) {
                 setActiveShipment(fresh);
                 setMatchedCustomer(verifyRes.matchedCustomer || null);
@@ -613,23 +656,7 @@ export const App: React.FC = () => {
       clearInterval(intervalId);
       window.removeEventListener('focus', syncShipments);
     };
-  }, [activeShipment, matchedCustomer?.phone, matchedCustomer?.id, matchedCustomer?.orderId]);
-
-  // Secret keyboard shortcut for the owner (Ctrl+Shift+A or Alt+A)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'A' || e.key === 'a')) {
-        e.preventDefault();
-        if (adminUser) {
-          setCurrentView('admin');
-        } else {
-          setIsAdminLoginOpen(true);
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [adminUser]);
+  }, [activeShipment?.id, matchedCustomer?.phone, matchedCustomer?.id, matchedCustomer?.orderId]);
 
   // Synchronize associated shipments and loyalty balance for the verified customer
   useEffect(() => {
@@ -1175,11 +1202,13 @@ export const App: React.FC = () => {
               matchedCustomer={matchedCustomer}
             />
 
-            {/* 5. Interactive Satellite Route Map */}
-            <RouteMap
-              shipment={effectiveActiveShipment || activeShipment}
-              matchedCustomer={matchedCustomer}
-            />
+            {/* 5. Interactive Satellite Route Map (Lazy-loaded with Leaflet) */}
+            <Suspense fallback={<div className="h-[320px] rounded-3xl bg-slate-100 dark:bg-[#132240] animate-pulse border border-slate-200 dark:border-[#C5A059]/20" />}>
+              <RouteMap
+                shipment={effectiveActiveShipment || activeShipment}
+                matchedCustomer={matchedCustomer}
+              />
+            </Suspense>
 
             {/* 6. Journey Stations Carousel */}
             <JourneyStations
@@ -1265,18 +1294,20 @@ export const App: React.FC = () => {
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: 0.35, ease: 'easeOut' }}
           >
-            <MyShipmentsView
-              settings={settings}
-              notifications={customerVisibleNotifications}
-              initialCustomerPhone={customerPhone}
-              onLogoutCustomer={handleCustomerLogout}
-              onSelectShipment={handleSelectShipmentFromList}
-              onGoHome={() => {
-                setCurrentView('search');
-                setBottomNavTab('home');
-                window.scrollTo(0, 0);
-              }}
-            />
+            <Suspense fallback={<LazyViewFallback label="جاري تحميل شحناتك..." />}>
+              <MyShipmentsView
+                settings={settings}
+                notifications={customerVisibleNotifications}
+                initialCustomerPhone={customerPhone}
+                onLogoutCustomer={handleCustomerLogout}
+                onSelectShipment={handleSelectShipmentFromList}
+                onGoHome={() => {
+                  setCurrentView('search');
+                  setBottomNavTab('home');
+                  window.scrollTo(0, 0);
+                }}
+              />
+            </Suspense>
           </motion.div>
         )}
 
@@ -1289,10 +1320,12 @@ export const App: React.FC = () => {
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: 0.35, ease: 'easeOut' }}
           >
-            <CustomerServiceView
-              settings={settings}
-              onOpenGuide={() => setIsGuideOpen(true)}
-            />
+            <Suspense fallback={<LazyViewFallback label="جاري تحميل خدمة العملاء..." />}>
+              <CustomerServiceView
+                settings={settings}
+                onOpenGuide={() => setIsGuideOpen(true)}
+              />
+            </Suspense>
           </motion.div>
         )}
 
@@ -1304,21 +1337,23 @@ export const App: React.FC = () => {
               animate={{ opacity: 1 }}
               transition={{ duration: 0.3 }}
             >
-              <AdminDashboard
-                currentUser={adminUser}
-                onLogout={handleAdminLogout}
-                onViewShipmentAsCustomer={handleViewShipmentFromAdmin}
-                onSettingsUpdated={(updated) => setSettings(updated)}
-                onGoHome={() => {
-                  setCurrentView('search');
-                  setBottomNavTab('home');
-                  if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
-                    try {
-                      history.replaceState(null, '', window.location.pathname);
-                    } catch {}
-                  }
-                }}
-              />
+              <Suspense fallback={<LazyViewFallback label="جاري تحميل لوحة التحكم اللوجستية..." />}>
+                <AdminDashboard
+                  currentUser={adminUser}
+                  onLogout={handleAdminLogout}
+                  onViewShipmentAsCustomer={handleViewShipmentFromAdmin}
+                  onSettingsUpdated={(updated) => setSettings(updated)}
+                  onGoHome={() => {
+                    setCurrentView('search');
+                    setBottomNavTab('home');
+                    if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
+                      try {
+                        history.replaceState(null, '', window.location.pathname);
+                      } catch {}
+                    }
+                  }}
+                />
+              </Suspense>
             </motion.div>
           ) : (
             <div className="py-12 text-center max-w-md mx-auto bg-white dark:bg-[#132240] p-8 rounded-3xl border border-slate-200 dark:border-[#C5A059]/30 shadow-xl transition-colors">
@@ -1467,65 +1502,85 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Notifications Modal */}
-      <NotificationsModal
-        isOpen={isNotificationsOpen}
-        onClose={() => setIsNotificationsOpen(false)}
-        notifications={customerVisibleNotifications}
-        onMarkAsRead={handleMarkNotifAsRead}
-      />
+      {/* Notifications Modal (Lazy-loaded on first open) */}
+      {isNotificationsOpen && (
+        <Suspense fallback={null}>
+          <NotificationsModal
+            isOpen={isNotificationsOpen}
+            onClose={() => setIsNotificationsOpen(false)}
+            notifications={customerVisibleNotifications}
+            onMarkAsRead={handleMarkNotifAsRead}
+          />
+        </Suspense>
+      )}
 
-      {/* AI Assistant Modal (مساعد Darp الذكي) */}
-      <AIAssistantModal
-        isOpen={isAIAssistantOpen}
-        onClose={() => setIsAIAssistantOpen(false)}
-        activeShipment={effectiveActiveShipment || activeShipment}
-        settings={settings}
-      />
+      {/* AI Assistant Modal (Lazy-loaded on first open, kept mounted afterward to preserve chat) */}
+      {(isAIAssistantOpen || hasOpenedAI) && (
+        <Suspense fallback={isAIAssistantOpen ? <SystemGuideModalPropsFallback /> : null}>
+          <AIAssistantModal
+            isOpen={isAIAssistantOpen}
+            onClose={() => setIsAIAssistantOpen(false)}
+            activeShipment={effectiveActiveShipment || activeShipment}
+            settings={settings}
+          />
+        </Suspense>
+      )}
 
-      {/* Expedite Shipment Modal (زر استعجال الشحن) */}
-      <ExpediteShipmentModal
-        isOpen={isExpediteModalOpen}
-        onClose={() => setIsExpediteModalOpen(false)}
-        shipment={activeShipment}
-        customerName={matchedCustomer?.name || activeShipment?.customerName}
-        customerPhone={matchedCustomer?.phone || activeShipment?.phone}
-        settings={settings}
-        onShipmentExpedited={(updated) => {
-          setActiveShipment(updated);
-          TrackingAPI.getEvents(updated.id).then(setActiveEvents);
-          TrackingAPI.getNotifications(updated.id, {
-            phone: matchedCustomer?.phone || activeShipment?.phone || customerPhone,
-            orderId: matchedCustomer?.orderId || activeShipment?.orderId,
-            customerId: matchedCustomer?.id || activeShipment?.customerId,
-          }).then(setNotifications);
-        }}
-      />
+      {/* Expedite Shipment Modal (Lazy-loaded on open) */}
+      {isExpediteModalOpen && (
+        <Suspense fallback={null}>
+          <ExpediteShipmentModal
+            isOpen={isExpediteModalOpen}
+            onClose={() => setIsExpediteModalOpen(false)}
+            shipment={activeShipment}
+            customerName={matchedCustomer?.name || activeShipment?.customerName}
+            customerPhone={matchedCustomer?.phone || activeShipment?.phone}
+            settings={settings}
+            onShipmentExpedited={(updated) => {
+              setActiveShipment(updated);
+              TrackingAPI.getEvents(updated.id).then(setActiveEvents);
+              TrackingAPI.getNotifications(updated.id, {
+                phone: matchedCustomer?.phone || activeShipment?.phone || customerPhone,
+                orderId: matchedCustomer?.orderId || activeShipment?.orderId,
+                customerId: matchedCustomer?.id || activeShipment?.customerId,
+              }).then(setNotifications);
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Admin Login Modal */}
-      <AdminLoginModal
-        isOpen={isAdminLoginOpen}
-        onClose={() => {
-          setIsAdminLoginOpen(false);
-          if (!adminUser && currentView === 'admin') {
-            setCurrentView('search');
-            setBottomNavTab('home');
-            if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
-              try {
-                history.replaceState(null, '', window.location.pathname);
-              } catch {}
-            }
-          }
-        }}
-        onLoginSuccess={handleAdminLoginSuccess}
-      />
+      {/* Admin Login Modal (Lazy-loaded on open) */}
+      {isAdminLoginOpen && (
+        <Suspense fallback={null}>
+          <AdminLoginModal
+            isOpen={isAdminLoginOpen}
+            onClose={() => {
+              setIsAdminLoginOpen(false);
+              if (!adminUser && currentView === 'admin') {
+                setCurrentView('search');
+                setBottomNavTab('home');
+                if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
+                  try {
+                    history.replaceState(null, '', window.location.pathname);
+                  } catch {}
+                }
+              }
+            }}
+            onLoginSuccess={handleAdminLoginSuccess}
+          />
+        </Suspense>
+      )}
 
-      {/* Customer Usage & Tracking Guide Modal (دليل استخدام وتتبع الشحنات للعملاء) */}
-      <SystemGuideModal
-        isOpen={isGuideOpen}
-        onClose={() => setIsGuideOpen(false)}
-        settings={settings}
-      />
+      {/* Customer Usage & Tracking Guide Modal (Lazy-loaded on open) */}
+      {isGuideOpen && (
+        <Suspense fallback={null}>
+          <SystemGuideModal
+            isOpen={isGuideOpen}
+            onClose={() => setIsGuideOpen(false)}
+            settings={settings}
+          />
+        </Suspense>
+      )}
 
     </div>
   );

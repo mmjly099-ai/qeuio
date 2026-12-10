@@ -21,6 +21,7 @@ import {
   Plus,
   Minus,
 } from 'lucide-react';
+import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
 import { Shipment, ShipmentCustomer, RouteStation, ShipmentStage } from '../types';
 import { ROUTE_STATIONS_COORDINATES } from '../data/initialData';
