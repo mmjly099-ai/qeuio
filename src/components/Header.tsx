@@ -174,8 +174,8 @@ export const Header: React.FC<HeaderProps> = ({
               <span>خدمة العملاء</span>
             </button>
 
-            {/* Owner Portal / Admin Navigation (خاص بحساب mmjly099@gmail.com فقط) */}
-            {isAdminLoggedIn && adminUser?.email?.toLowerCase() === 'mmjly099@gmail.com' && (
+            {/* Owner Portal / Admin Navigation (for authenticated admin only) */}
+            {isAdminLoggedIn && adminUser?.role === 'admin' && (
               <button
                 id="header-nav-admin"
                 type="button"
@@ -253,8 +253,8 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </button>
 
-            {/* Quick Mobile Admin Button strictly for logged-in owner mmjly099@gmail.com */}
-            {isAdminLoggedIn && adminUser?.email?.toLowerCase() === 'mmjly099@gmail.com' && (
+            {/* Quick Mobile Admin Button strictly for logged-in admin */}
+            {isAdminLoggedIn && adminUser?.role === 'admin' && (
               <button
                 type="button"
                 onClick={onOpenAdmin}
@@ -418,7 +418,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {/* Owner Admin Navigation in Drawer */}
-          {isAdminLoggedIn && adminUser?.email?.toLowerCase() === 'mmjly099@gmail.com' && (
+          {isAdminLoggedIn && adminUser?.role === 'admin' && (
             <div className="pt-2 border-t border-[#C5A059]/20 space-y-2">
               <button
                 id="mobile-nav-admin"

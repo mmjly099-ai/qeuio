@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldCheck, X, Lock, Mail, AlertCircle, Loader2, KeyRound, Cloud } from 'lucide-react';
+import { ShieldCheck, X, Lock, Mail, AlertCircle, Loader2, KeyRound } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { TrackingAPI } from '../../services/api';
 import { AdminUser } from '../../types';
@@ -18,23 +18,9 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [isCloudLoading, setIsCloudLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
-
-  const handleGoogleCloudLogin = async () => {
-    try {
-      setIsCloudLoading(true);
-      setError(null);
-      const user = await TrackingAPI.signInCloudAdminWithGoogle();
-      onLoginSuccess(user);
-    } catch (err: any) {
-      setError(err?.message || 'تعذر تسجيل الدخول عبر Google للمزامنة السحابية.');
-    } finally {
-      setIsCloudLoading(false);
-    }
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -81,7 +67,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
               <div>
                 <h3 className="text-lg font-black">دخول لوحة الإدارة</h3>
                 <p className="text-xs text-slate-200">
-                  لوحة التحكم اللوجستية ومزامنة السحابة
+                  لوحة التحكم اللوجستية وإدارة الشحنات
                 </p>
               </div>
             </div>
@@ -95,47 +81,14 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
             </button>
           </div>
 
-          {/* Primary Google Cloud Sign-In & Sync */}
-          <div className="p-6 pb-2 space-y-3">
+          {/* Email / Password Form */}
+          <form onSubmit={handleSubmit} className="p-6 space-y-4">
             {error && (
               <div className="p-3.5 rounded-2xl bg-[#1A3668]/10 dark:bg-[#0B132B] border border-[#C5A059]/40 text-[#1A3668] dark:text-[#C5A059] text-xs font-bold flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 text-[#C5A059] shrink-0" />
                 <span>{error}</span>
               </div>
             )}
-
-            <button
-              type="button"
-              onClick={handleGoogleCloudLogin}
-              disabled={isLoading || isCloudLoading}
-              className="w-full h-12 rounded-2xl bg-gradient-to-r from-[#C5A059] to-[#E6C275] hover:opacity-95 text-[#1A3668] font-black text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
-            >
-              {isCloudLoading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-[#1A3668]" />
-                  <span>جاري المصادقة السحابية...</span>
-                </>
-              ) : (
-                <>
-                  <Cloud className="w-4 h-4 text-[#1A3668]" />
-                  <span>تسجيل الدخول ومزامنة السحابة عبر Google</span>
-                </>
-              )}
-            </button>
-            <p className="text-[11px] text-center text-slate-500 dark:text-slate-300">
-              اربطه مرة واحدة فقط لترتفع كل شحنة جديدة وتُحدَّث تلقائياً في قاعدة البيانات لجميع العملاء
-            </p>
-          </div>
-
-          {/* Email / Password Fallback Form */}
-          <form onSubmit={handleSubmit} className="p-6 pt-3 space-y-4">
-            <div className="relative flex items-center py-1">
-              <div className="grow border-t border-slate-300 dark:border-white/10" />
-              <span className="shrink mx-3 text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                أو الدخول بالبريد وكلمة المرور
-              </span>
-              <div className="grow border-t border-slate-300 dark:border-white/10" />
-            </div>
 
             {/* Email Field */}
             <div>
@@ -146,6 +99,8 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 <input
                   type="email"
                   value={email}
+                  placeholder="أدخل البريد الإلكتروني"
+                  autoComplete="username"
                   onChange={(e) => setEmail(e.target.value)}
                   dir="ltr"
                   className="w-full h-12 px-4 pl-10 rounded-2xl bg-white dark:bg-[#0B132B] border border-slate-300 dark:border-[#C5A059]/30 text-sm font-semibold text-[#1A3668] dark:text-[#F3F4F6] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#C5A059]"
@@ -164,6 +119,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                   type="password"
                   value={password}
                   placeholder="أدخل كلمة المرور"
+                  autoComplete="current-password"
                   onChange={(e) => setPassword(e.target.value)}
                   dir="ltr"
                   className="w-full h-12 px-4 pl-10 rounded-2xl bg-white dark:bg-[#0B132B] border border-slate-300 dark:border-[#C5A059]/30 text-sm font-semibold text-[#1A3668] dark:text-[#F3F4F6] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#C5A059]"
@@ -175,7 +131,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
             {/* Submit Button */}
             <button
               type="submit"
-              disabled={isLoading || isCloudLoading}
+              disabled={isLoading}
               className="w-full h-12 rounded-2xl bg-[#1A3668] hover:bg-[#132649] text-white border border-[#C5A059]/40 font-black text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
             >
               {isLoading ? (

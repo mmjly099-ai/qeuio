@@ -54,9 +54,14 @@ describe('Consolidated Shipments Architecture — End-to-End 9 Mandatory Checks'
     return { status: res.status, ok: res.ok, json };
   }
 
+  const origEnv = { ...process.env };
+
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'darp-consol-test-'));
     dbPath = path.join(tmpDir, 'db.json');
+    process.env.DARP_SESSION_SECRET = 'consol-test-secret-at-least-32-chars-long';
+    process.env.ADMIN_EMAIL = 'test-consol-admin@darp.local';
+    process.env.ADMIN_PASSWORD = 'TestConsolAdminPassword#2026';
     db = new ServerDatabase(dbPath);
     const app = createApp(db);
 
@@ -74,8 +79,8 @@ describe('Consolidated Shipments Architecture — End-to-End 9 Mandatory Checks'
     const loginRes = await apiFetch('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({
-        email: 'mmjly099@gmail.com',
-        password: 'masnaamasnaa',
+        email: 'test-consol-admin@darp.local',
+        password: 'TestConsolAdminPassword#2026',
       }),
     });
     expect(loginRes.status).toBe(200);
@@ -84,6 +89,7 @@ describe('Consolidated Shipments Architecture — End-to-End 9 Mandatory Checks'
   });
 
   afterAll(async () => {
+    process.env = { ...origEnv };
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });

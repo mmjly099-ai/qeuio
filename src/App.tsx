@@ -888,7 +888,7 @@ export const App: React.FC = () => {
       setCurrentView('customer_service');
       window.scrollTo(0, 0);
     } else if (tab === 'admin') {
-      if (adminUser && adminUser.email?.toLowerCase() === 'mmjly099@gmail.com') {
+      if (adminUser && adminUser.role === 'admin') {
         setCurrentView('admin');
         window.scrollTo(0, 0);
       } else {
@@ -1331,7 +1331,7 @@ export const App: React.FC = () => {
 
         {/* VIEW 5: ADMIN DASHBOARD */}
         {currentView === 'admin' && (
-          adminUser && adminUser.email?.toLowerCase() === 'mmjly099@gmail.com' ? (
+          adminUser && adminUser.role === 'admin' ? (
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -1435,7 +1435,7 @@ export const App: React.FC = () => {
               <span>مساعد الذكاء الاصطناعي</span>
             </button>
             {/* Admin Portal access strictly for the owner */}
-            {adminUser && adminUser.email?.toLowerCase() === 'mmjly099@gmail.com' && (
+            {adminUser && adminUser.role === 'admin' && (
               <>
                 <span className="text-slate-300 dark:text-slate-700">•</span>
                 <button
@@ -1470,7 +1470,7 @@ export const App: React.FC = () => {
           activeTab={bottomNavTab}
           unreadNotifsCount={unreadCount}
           onSelectTab={handleSelectBottomNav}
-          isAdmin={adminUser?.email?.toLowerCase() === 'mmjly099@gmail.com'}
+          isAdmin={adminUser?.role === 'admin'}
           isDarkMode={isDarkMode}
         />
       )}

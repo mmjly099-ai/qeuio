@@ -614,7 +614,14 @@ export const LocalStore = {
       const data = localStorage.getItem(STORAGE_KEYS.ADMIN_AUTH);
       if (data) {
         const parsed = JSON.parse(data);
-        if (parsed && parsed.email?.toLowerCase() === 'mmjly099@gmail.com') {
+        if (
+          parsed &&
+          parsed.role === 'admin' &&
+          typeof parsed.email === 'string' &&
+          parsed.email.includes('@') &&
+          typeof parsed.token === 'string' &&
+          parsed.token.includes('.')
+        ) {
           return parsed;
         }
       }

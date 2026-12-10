@@ -5,16 +5,9 @@ import path from 'path';
 
 /**
  * B1 Security Hardening — Server-Side Auth, Scrypt Hashing & Token Signing.
- * Zero plaintext passwords are stored in source code or frontend bundles.
+ * Zero plaintext passwords, hashes, or admin emails are stored in source code or frontend bundles.
  */
 
-// One-way salted scrypt digest used ONLY as transitional bootstrap when no custom
-// password or ADMIN_PASSWORD / ADMIN_PASSWORD_HASH environment variable is set.
-// Superseded immediately once ADMIN_PASSWORD(_HASH) is configured or changed via Dashboard.
-const LEGACY_TRANSITION_SCRYPT_HASH =
-  'scrypt$f640f08c39736670286e6c6d4c7ab5b9$330cc70f30132bded9bbf0f2906c4c6b10c1ea0871acb9f280348a90f19f1a0c56e2ccc5e5422d6d8c727bb9e2b78ade861ae13cd728f8b7f1d136986c979640';
-
-const DEFAULT_OWNER_EMAIL = 'mmjly099@gmail.com';
 const ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CUSTOMER_SCOPE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -233,15 +226,11 @@ export function resolveConfiguredAdminEmail(config?: ServerAuthConfigRecord | nu
   if (envEmail && (!config?.updatedViaApp || (currentSeed && currentSeed !== config?.envSeedDigest))) {
     return envEmail;
   }
-  return cfgEmail || envEmail || DEFAULT_OWNER_EMAIL;
+  return cfgEmail || envEmail;
 }
 
-export function isUsingTransitionalDefaultAuth(config?: ServerAuthConfigRecord | null): boolean {
-  const envHash = (process.env.ADMIN_PASSWORD_HASH || '').trim();
-  const envPass = (process.env.ADMIN_PASSWORD || '').trim();
-  if (envHash || envPass) return false;
-  if (config?.passwordHash && config.updatedViaApp) return false;
-  return true;
+export function isUsingTransitionalDefaultAuth(_config?: ServerAuthConfigRecord | null): boolean {
+  return false;
 }
 
 export function verifyAdminCredentials(
@@ -256,7 +245,7 @@ export function verifyAdminCredentials(
 } {
   const cleanEmail = String(emailInput || '').trim().toLowerCase();
   const expectedEmail = resolveConfiguredAdminEmail(config);
-  const envEmail = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+  const envEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const resolvedName = config?.name || 'مالك ومدير Darp';
 
   const currentEnvSeedDigest = getCurrentEnvSeedDigest();
@@ -267,6 +256,7 @@ export function verifyAdminCredentials(
   const hasActiveAppOverride = Boolean(
     config?.passwordHash &&
       config?.updatedViaApp &&
+      expectedEmail &&
       (!currentEnvSeedDigest || currentEnvSeedDigest === config?.envSeedDigest)
   );
 
@@ -282,28 +272,38 @@ export function verifyAdminCredentials(
   }
 
   // Env-configured password hash or password (Vercel / server env vars)
-  if (envHash || envPass) {
-    const allowedEmail = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
-    const emailMatches = cleanEmail === allowedEmail;
+  if ((envHash || envPass) && envEmail) {
+    const emailMatches = cleanEmail === envEmail;
     const passMatches = envHash
       ? verifyPasswordScrypt(passwordInput, envHash)
       : timingSafeCompareStrings(passwordInput, envPass);
     return {
       valid: emailMatches && passMatches,
-      resolvedEmail: allowedEmail,
+      resolvedEmail: envEmail,
       resolvedName,
       usingTransitionalDefault: false,
     };
   }
 
-  // Transitional out-of-the-box fallback (salted scrypt hash, never plaintext)
-  const emailMatches = cleanEmail === expectedEmail || cleanEmail === envEmail;
-  const passMatches = verifyPasswordScrypt(passwordInput, LEGACY_TRANSITION_SCRYPT_HASH);
+  // Server-only persisted hash fallback (e.g. .darp-auth-config.json)
+  if (config?.passwordHash && config?.email) {
+    const cfgEmail = config.email.trim().toLowerCase();
+    const emailMatches = Boolean(cfgEmail && cleanEmail === cfgEmail);
+    const passMatches = verifyPasswordScrypt(passwordInput, config.passwordHash);
+    return {
+      valid: emailMatches && passMatches,
+      resolvedEmail: cfgEmail,
+      resolvedName,
+      usingTransitionalDefault: false,
+    };
+  }
+
+  // Fail closed when no admin credentials are configured in env or server auth config
   return {
-    valid: emailMatches && passMatches,
-    resolvedEmail: expectedEmail,
+    valid: false,
+    resolvedEmail: '',
     resolvedName,
-    usingTransitionalDefault: true,
+    usingTransitionalDefault: false,
   };
 }
 

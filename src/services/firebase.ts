@@ -211,7 +211,21 @@ const REDEMPTIONS_COLLECTION = 'redemptions';
 const REFERRALS_COLLECTION = 'referrals';
 const LOYALTY_SETTINGS_COLLECTION = 'loyalty_settings';
 
-const ADMIN_EMAIL = 'mmjly099@gmail.com';
+function getSessionAdminEmail(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem('topstore_admin_auth_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.role === 'admin' && typeof parsed?.email === 'string' && parsed.email.includes('@')) {
+      return parsed.email.trim().toLowerCase();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const VALID_STATUSES: ShipmentStatus[] = ['completed', 'current', 'pending', 'delayed', 'paused'];
 
 /**
@@ -752,10 +766,13 @@ function clampShipmentForFirestore(shipment: Shipment): Shipment {
 
 export function hasVerifiedFirebaseAdminAuth(): boolean {
   const user = auth.currentUser;
+  const expectedEmail = getSessionAdminEmail();
   return Boolean(
     user &&
       user.emailVerified &&
-      user.email?.toLowerCase() === ADMIN_EMAIL
+      user.email &&
+      expectedEmail &&
+      user.email.toLowerCase() === expectedEmail
   );
 }
 
@@ -795,10 +812,11 @@ export async function signInAdminWithGoogle(): Promise<{
   try {
     const result = await signInWithPopup(auth, provider);
     const email = result.user?.email?.toLowerCase() || '';
-    if (!result.user?.emailVerified || email !== ADMIN_EMAIL) {
+    const expectedEmail = getSessionAdminEmail();
+    if (!result.user?.emailVerified || !email || (expectedEmail && email !== expectedEmail)) {
       await signOut(auth).catch(() => {});
       throw new Error(
-        `يجب تسجيل الدخول بحساب مالك النظام المعتمد (${ADMIN_EMAIL}) لتفعيل المزامنة السحابية.`
+        'يجب تسجيل الدخول بحساب مالك النظام المعتمد لتفعيل المزامنة السحابية.'
       );
     }
     return {
@@ -842,10 +860,13 @@ export function onFirebaseAdminAuthChange(
   callback: (isVerifiedAdmin: boolean, email: string | null) => void
 ): () => void {
   return onAuthStateChanged(auth, (user) => {
+    const expectedEmail = getSessionAdminEmail();
     const isOk = Boolean(
       user &&
         user.emailVerified &&
-        user.email?.toLowerCase() === ADMIN_EMAIL
+        user.email &&
+        expectedEmail &&
+        user.email.toLowerCase() === expectedEmail
     );
     if (!isOk) {
       sharedShipmentSyncHub.reset();

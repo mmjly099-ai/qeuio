@@ -2,13 +2,14 @@ import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { getOrCreateUser } from '../db/repository.ts';
+import { loadServerAuthConfig, resolveConfiguredAdminEmail } from '../../server/authSecurity.ts';
 
 export interface AuthRequest extends Request {
   user?: DecodedIdToken;
 }
 
 function getExpectedAdminEmail(): string {
-  return (process.env.ADMIN_EMAIL || 'mmjly099@gmail.com').trim().toLowerCase();
+  return resolveConfiguredAdminEmail(loadServerAuthConfig());
 }
 
 export async function verifyFirebaseAdminBearer(
@@ -21,7 +22,8 @@ export async function verifyFirebaseAdminBearer(
   if (!token || token.split('.').length !== 3) return null;
   try {
     const decoded = await adminAuth.verifyIdToken(token);
-    if (!decoded.email_verified || decoded.email?.toLowerCase() !== getExpectedAdminEmail()) {
+    const expected = getExpectedAdminEmail();
+    if (!expected || !decoded.email_verified || decoded.email?.toLowerCase() !== expected) {
       return null;
     }
     req.user = decoded;

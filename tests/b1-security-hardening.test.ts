@@ -62,7 +62,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
 
   it('1. Rejects invalid admin logins, authenticates with server scrypt verification, and persists session across cold starts', async () => {
     process.env.DARP_SESSION_SECRET = 'b1-test-stable-secret-at-least-32-chars-long';
-    process.env.ADMIN_EMAIL = 'mmjly099@gmail.com';
+    process.env.ADMIN_EMAIL = 'test-admin@darp.local';
     process.env.ADMIN_PASSWORD = 'StrongOwnerPassword#2026';
 
     const srv1 = await startTestServer(dbPath);
@@ -73,7 +73,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const badLogin = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'WrongPassword123',
         }),
       });
@@ -94,7 +94,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const okLogin = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'StrongOwnerPassword#2026',
         }),
       });
@@ -121,7 +121,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       });
       expect(verifyColdStart.status).toBe(200);
       expect(verifyColdStart.json?.valid).toBe(true);
-      expect(verifyColdStart.json?.user?.email).toBe('mmjly099@gmail.com');
+      expect(verifyColdStart.json?.user?.email).toBe('test-admin@darp.local');
 
       const shipsColdStart = await httpJson(`${srv2.baseUrl}/api/shipments`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -147,7 +147,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
 
   it('2. Supports server-side password change with scrypt persistence, enforces 8+ chars, and invalidates old password', async () => {
     delete process.env.DARP_SESSION_SECRET; // Also verify persisted local session secret works without env var
-    process.env.ADMIN_EMAIL = 'mmjly099@gmail.com';
+    process.env.ADMIN_EMAIL = 'test-admin@darp.local';
     process.env.ADMIN_PASSWORD = 'InitialPassword#1';
 
     const srv1 = await startTestServer(dbPath);
@@ -155,7 +155,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const login1 = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'InitialPassword#1',
         }),
       });
@@ -211,7 +211,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const oldLogin = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'InitialPassword#1',
         }),
       });
@@ -220,7 +220,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const newLogin = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'RotatedStrongPassword#99',
         }),
       });
@@ -232,6 +232,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
 
   it('3. Protects auto-transition-check, settings logoUrl, and enforces scoped customer access on loyalty routes', async () => {
     process.env.DARP_SESSION_SECRET = 'b1-loyalty-test-secret-32-chars-minimum';
+    process.env.ADMIN_EMAIL = 'test-admin@darp.local';
     process.env.ADMIN_PASSWORD = 'AdminPass#Loyalty1';
 
     const srv = await startTestServer(dbPath);
@@ -240,7 +241,7 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       const adminLogin = await httpJson(`${srv.baseUrl}/api/auth/login`, {
         method: 'POST',
         body: JSON.stringify({
-          email: 'mmjly099@gmail.com',
+          email: 'test-admin@darp.local',
           password: 'AdminPass#Loyalty1',
         }),
       });
@@ -505,13 +506,13 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       for (let i = 0; i < 3; i++) {
         const res = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
           method: 'POST',
-          body: JSON.stringify({ email: 'mmjly099@gmail.com', password: 'wrong' }),
+          body: JSON.stringify({ email: 'test-admin@darp.local', password: 'wrong' }),
         });
         expect(res.status).toBe(401);
       }
       const bruteBlocked = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
         method: 'POST',
-        body: JSON.stringify({ email: 'mmjly099@gmail.com', password: 'wrong' }),
+        body: JSON.stringify({ email: 'test-admin@darp.local', password: 'wrong' }),
       });
       expect(bruteBlocked.status).toBe(429);
     } finally {
@@ -519,18 +520,22 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
     }
   });
 
-  it('5. Verifies zero hardcoded admin passwords or secret storage helpers exist anywhere in frontend src/', () => {
+  it('5. Verifies zero hardcoded admin passwords, emails, or secret storage helpers exist anywhere in src/ or server/', () => {
     const srcDir = path.join(process.cwd(), 'src');
+    const serverDir = path.join(process.cwd(), 'server');
     const forbiddenPatterns = [
-      'masnaamasnaa',
+      ['masnaa', 'masnaa'].join(''),
+      ['mmjly099', '@gmail.com'].join(''),
       'admin123',
       'getAdminCredentials',
       'saveAdminCredentials',
       'topstore_admin_credentials_v1',
       'topstore-token-',
+      'LEGACY_TRANSITION_SCRYPT_HASH',
     ];
 
     const walk = (dir: string): string[] => {
+      if (!fs.existsSync(dir)) return [];
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       const files: string[] = [];
       for (const e of entries) {
@@ -544,10 +549,15 @@ describe('B1 Security Hardening — Auth, API Guards, Customer Scopes & Persiste
       return files;
     };
 
-    const srcFiles = walk(srcDir);
-    expect(srcFiles.length).toBeGreaterThan(10);
+    const codeFiles = [
+      ...walk(srcDir),
+      ...walk(serverDir),
+      path.join(process.cwd(), 'server.ts'),
+      path.join(process.cwd(), '.env.example'),
+    ];
+    expect(codeFiles.length).toBeGreaterThan(10);
 
-    for (const file of srcFiles) {
+    for (const file of codeFiles) {
       const content = fs.readFileSync(file, 'utf8');
       const isStorageCleanup = file.endsWith(path.join('src', 'services', 'storage.ts'));
       const sanitized = isStorageCleanup

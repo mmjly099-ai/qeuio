@@ -72,7 +72,8 @@ export async function getOrCreateUser(uid: string, email: string) {
           uid,
           email,
           role:
-            email.toLowerCase() === (process.env.ADMIN_EMAIL || 'mmjly099@gmail.com').trim().toLowerCase()
+            process.env.ADMIN_EMAIL &&
+            email.toLowerCase() === process.env.ADMIN_EMAIL.trim().toLowerCase()
               ? 'admin'
               : 'viewer',
           updatedAt: new Date(),

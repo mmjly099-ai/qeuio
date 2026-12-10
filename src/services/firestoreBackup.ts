@@ -27,8 +27,22 @@ import {
 
 const EXPECTED_PROJECT_ID = 'organic-guild-qthv3';
 const EXPECTED_DATABASE_ID = 'ai-studio-topstore-05ecfb48-8989-4fe8-a9f3-406f7cd94fb1';
-const ADMIN_EMAIL_EXACT = 'mmjly099@gmail.com';
 const FIREBASE_WEB_API_KEY = String(firebaseConfig.apiKey || '');
+
+function getActiveSessionAdminEmail(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem('topstore_admin_auth_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.role === 'admin' && typeof parsed?.email === 'string' && parsed.email.includes('@')) {
+      return parsed.email.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export const REQUIRED_LISTABLE_COLLECTIONS = [
   'shipments',
@@ -517,8 +531,17 @@ export async function inspectFirestoreBackupAuth(options?: {
     emailVerifiedTokenClaim = claims.email_verified === true;
 
     const claimEmail = typeof claims.email === 'string' ? claims.email : '';
-    emailMatchesAdminExact = claimEmail === ADMIN_EMAIL_EXACT;
-    emailMatchesAdminCaseInsensitive = claimEmail.toLowerCase() === ADMIN_EMAIL_EXACT;
+    const sessionAdminEmail = getActiveSessionAdminEmail();
+    emailMatchesAdminExact = Boolean(
+      claimEmail &&
+        emailVerifiedTokenClaim &&
+        (!sessionAdminEmail || claimEmail === sessionAdminEmail)
+    );
+    emailMatchesAdminCaseInsensitive = Boolean(
+      claimEmail &&
+        emailVerifiedTokenClaim &&
+        (!sessionAdminEmail || claimEmail.toLowerCase() === sessionAdminEmail.toLowerCase())
+    );
 
     if (!hasValidIdToken) {
       issues.push('تعذر الحصول على Firebase ID Token صالح من جلسة المستخدم.');
