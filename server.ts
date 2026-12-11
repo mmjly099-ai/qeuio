@@ -37,6 +37,7 @@ import {
   createCustomerScopeToken,
   verifyCustomerScopeToken,
   isUsingTransitionalDefaultAuth,
+  hasAdminCredentialsConfigured,
   resolveConfiguredAdminEmail,
   sanitizeLogoUrl,
   type ServerAuthConfigRecord,
@@ -444,6 +445,58 @@ ${
     if (isSecure) attrs.push('Secure');
     res.append('Set-Cookie', attrs.join('; '));
   };
+
+  app.get('/api/auth/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authConfig = getCurrentAuthConfig();
+    const status = hasAdminCredentialsConfigured(authConfig);
+    return res.json({
+      configured: status.configured,
+      envConfigured: status.envConfigured,
+      runtime: process.env.VERCEL || process.env.VERCEL_ENV ? 'vercel-serverless' : 'node',
+    });
+  });
+
+  // One-time First-Run Admin Setup (strictly fails closed 403 once any env or persisted credentials exist)
+  app.post('/api/auth/setup', authLoginRateLimit, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authConfig = getCurrentAuthConfig();
+    const status = hasAdminCredentialsConfigured(authConfig);
+    if (status.configured) {
+      return res.status(403).json({
+        error: 'تم تهيئة بيانات الإدارة مسبقاً. يرجى تسجيل الدخول أو استخدام خيار تغيير كلمة المرور من لوحة التحكم.',
+      });
+    }
+
+    const { email, password } = req.body || {};
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح للإدارة.' });
+    }
+    if (!password || typeof password !== 'string' || password.trim().length < 8) {
+      return res.status(400).json({ error: 'كلمة المرور يجب ألا تقل عن 8 خانات للأمان.' });
+    }
+
+    const updatedRecord = createUpdatedAdminAuthRecord(authConfig, {
+      newPassword: password.trim(),
+      newEmail: cleanEmail,
+    });
+    const persisted = saveServerAuthConfig(updatedRecord, db.getDataDir());
+    db.persistServerAuthConfigToPg(persisted);
+
+    const token = createSignedAdminToken(getSessionSecret(), cleanEmail);
+    setAdminSessionCookie(res, token);
+    return res.status(201).json({
+      success: true,
+      token,
+      user: {
+        id: 'admin-01',
+        email: cleanEmail,
+        name: persisted.name || 'مالك ومدير Darp',
+        role: 'admin',
+      },
+    });
+  });
 
   // Admin Login (Scrypt password verification OR Firebase Admin ID Token exchange)
   app.post('/api/auth/login', authLoginRateLimit, async (req: AuthRequest, res) => {

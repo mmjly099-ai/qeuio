@@ -29,38 +29,62 @@ import { JourneyStations } from './components/JourneyStations';
 import { Timeline } from './components/Timeline';
 import { ShipmentEventHistory } from './components/ShipmentEventHistory';
 import { SystemGuideModalPropsFallback, LazyViewFallback } from './components/LazyViewFallback';
+import { LazyViewErrorBoundary } from './components/LazyViewErrorBoundary';
+import { retryDynamicImport } from './utils/lazyWithRetry';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { ShipmentDetailsSkeleton } from './components/Skeletons/ShipmentDetailsSkeleton';
 
 // B2 Code Splitting: Load heavy views, Leaflet map, Recharts admin dashboard & modals on demand
 const RouteMap = lazy(() =>
-  import('./components/RouteMap').then((m) => ({ default: m.RouteMap }))
+  retryDynamicImport(() =>
+    import('./components/RouteMap').then((m) => ({ default: m.RouteMap }))
+  )
 );
 const MyShipmentsView = lazy(() =>
-  import('./components/MyShipments/MyShipmentsView').then((m) => ({ default: m.MyShipmentsView }))
+  retryDynamicImport(() =>
+    import('./components/MyShipments/MyShipmentsView').then((m) => ({
+      default: m.MyShipmentsView,
+    }))
+  )
 );
 const CustomerServiceView = lazy(() =>
-  import('./components/CustomerService/CustomerServiceView').then((m) => ({
-    default: m.CustomerServiceView,
-  }))
+  retryDynamicImport(() =>
+    import('./components/CustomerService/CustomerServiceView').then((m) => ({
+      default: m.CustomerServiceView,
+    }))
+  )
 );
 const NotificationsModal = lazy(() =>
-  import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
+  retryDynamicImport(() =>
+    import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
+  )
 );
 const AIAssistantModal = lazy(() =>
-  import('./components/AIAssistantModal').then((m) => ({ default: m.AIAssistantModal }))
+  retryDynamicImport(() =>
+    import('./components/AIAssistantModal').then((m) => ({ default: m.AIAssistantModal }))
+  )
 );
 const ExpediteShipmentModal = lazy(() =>
-  import('./components/ExpediteShipmentModal').then((m) => ({ default: m.ExpediteShipmentModal }))
+  retryDynamicImport(() =>
+    import('./components/ExpediteShipmentModal').then((m) => ({
+      default: m.ExpediteShipmentModal,
+    }))
+  )
 );
 const AdminLoginModal = lazy(() =>
-  import('./components/Admin/AdminLoginModal').then((m) => ({ default: m.AdminLoginModal }))
+  retryDynamicImport(() =>
+    import('./components/Admin/AdminLoginModal').then((m) => ({ default: m.AdminLoginModal }))
+  )
 );
 const AdminDashboard = lazy(() =>
-  import('./components/Admin/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+  retryDynamicImport(() =>
+    import('./components/Admin/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+  )
 );
 const SystemGuideModal = lazy(() =>
-  import('./components/SystemGuideModal').then((m) => ({ default: m.SystemGuideModal }))
+  retryDynamicImport(() =>
+    import('./components/SystemGuideModal').then((m) => ({ default: m.SystemGuideModal }))
+  )
 );
 import { TrackingAPI, cleanPhoneNumber, isPhoneMatching } from './services/api';
 import { FirebaseStore } from './services/firebase';
@@ -1203,12 +1227,14 @@ export const App: React.FC = () => {
             />
 
             {/* 5. Interactive Satellite Route Map (Lazy-loaded with Leaflet) */}
-            <Suspense fallback={<div className="h-[320px] rounded-3xl bg-slate-100 dark:bg-[#132240] animate-pulse border border-slate-200 dark:border-[#C5A059]/20" />}>
-              <RouteMap
-                shipment={effectiveActiveShipment || activeShipment}
-                matchedCustomer={matchedCustomer}
-              />
-            </Suspense>
+            <LazyViewErrorBoundary viewName="خريطة المسار" compact>
+              <Suspense fallback={<div className="h-[320px] rounded-3xl bg-slate-100 dark:bg-[#132240] animate-pulse border border-slate-200 dark:border-[#C5A059]/20" />}>
+                <RouteMap
+                  shipment={effectiveActiveShipment || activeShipment}
+                  matchedCustomer={matchedCustomer}
+                />
+              </Suspense>
+            </LazyViewErrorBoundary>
 
             {/* 6. Journey Stations Carousel */}
             <JourneyStations
@@ -1294,20 +1320,29 @@ export const App: React.FC = () => {
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: 0.35, ease: 'easeOut' }}
           >
-            <Suspense fallback={<LazyViewFallback label="جاري تحميل شحناتك..." />}>
-              <MyShipmentsView
-                settings={settings}
-                notifications={customerVisibleNotifications}
-                initialCustomerPhone={customerPhone}
-                onLogoutCustomer={handleCustomerLogout}
-                onSelectShipment={handleSelectShipmentFromList}
-                onGoHome={() => {
-                  setCurrentView('search');
-                  setBottomNavTab('home');
-                  window.scrollTo(0, 0);
-                }}
-              />
-            </Suspense>
+            <LazyViewErrorBoundary
+              viewName="شحناتي"
+              onGoBack={() => {
+                setCurrentView('search');
+                setBottomNavTab('home');
+                window.scrollTo(0, 0);
+              }}
+            >
+              <Suspense fallback={<LazyViewFallback label="جاري تحميل شحناتك..." />}>
+                <MyShipmentsView
+                  settings={settings}
+                  notifications={customerVisibleNotifications}
+                  initialCustomerPhone={customerPhone}
+                  onLogoutCustomer={handleCustomerLogout}
+                  onSelectShipment={handleSelectShipmentFromList}
+                  onGoHome={() => {
+                    setCurrentView('search');
+                    setBottomNavTab('home');
+                    window.scrollTo(0, 0);
+                  }}
+                />
+              </Suspense>
+            </LazyViewErrorBoundary>
           </motion.div>
         )}
 
@@ -1320,12 +1355,21 @@ export const App: React.FC = () => {
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: 0.35, ease: 'easeOut' }}
           >
-            <Suspense fallback={<LazyViewFallback label="جاري تحميل خدمة العملاء..." />}>
-              <CustomerServiceView
-                settings={settings}
-                onOpenGuide={() => setIsGuideOpen(true)}
-              />
-            </Suspense>
+            <LazyViewErrorBoundary
+              viewName="خدمة العملاء"
+              onGoBack={() => {
+                setCurrentView('search');
+                setBottomNavTab('home');
+                window.scrollTo(0, 0);
+              }}
+            >
+              <Suspense fallback={<LazyViewFallback label="جاري تحميل خدمة العملاء..." />}>
+                <CustomerServiceView
+                  settings={settings}
+                  onOpenGuide={() => setIsGuideOpen(true)}
+                />
+              </Suspense>
+            </LazyViewErrorBoundary>
           </motion.div>
         )}
 
@@ -1337,23 +1381,36 @@ export const App: React.FC = () => {
               animate={{ opacity: 1 }}
               transition={{ duration: 0.3 }}
             >
-              <Suspense fallback={<LazyViewFallback label="جاري تحميل لوحة التحكم اللوجستية..." />}>
-                <AdminDashboard
-                  currentUser={adminUser}
-                  onLogout={handleAdminLogout}
-                  onViewShipmentAsCustomer={handleViewShipmentFromAdmin}
-                  onSettingsUpdated={(updated) => setSettings(updated)}
-                  onGoHome={() => {
-                    setCurrentView('search');
-                    setBottomNavTab('home');
-                    if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
-                      try {
-                        history.replaceState(null, '', window.location.pathname);
-                      } catch {}
-                    }
-                  }}
-                />
-              </Suspense>
+              <LazyViewErrorBoundary
+                viewName="لوحة التحكم اللوجستية"
+                onGoBack={() => {
+                  setCurrentView('search');
+                  setBottomNavTab('home');
+                  if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
+                    try {
+                      history.replaceState(null, '', window.location.pathname);
+                    } catch {}
+                  }
+                }}
+              >
+                <Suspense fallback={<LazyViewFallback label="جاري تحميل لوحة التحكم اللوجستية..." />}>
+                  <AdminDashboard
+                    currentUser={adminUser}
+                    onLogout={handleAdminLogout}
+                    onViewShipmentAsCustomer={handleViewShipmentFromAdmin}
+                    onSettingsUpdated={(updated) => setSettings(updated)}
+                    onGoHome={() => {
+                      setCurrentView('search');
+                      setBottomNavTab('home');
+                      if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
+                        try {
+                          history.replaceState(null, '', window.location.pathname);
+                        } catch {}
+                      }
+                    }}
+                  />
+                </Suspense>
+              </LazyViewErrorBoundary>
             </motion.div>
           ) : (
             <div className="py-12 text-center max-w-md mx-auto bg-white dark:bg-[#132240] p-8 rounded-3xl border border-slate-200 dark:border-[#C5A059]/30 shadow-xl transition-colors">
@@ -1504,82 +1561,92 @@ export const App: React.FC = () => {
 
       {/* Notifications Modal (Lazy-loaded on first open) */}
       {isNotificationsOpen && (
-        <Suspense fallback={null}>
-          <NotificationsModal
-            isOpen={isNotificationsOpen}
-            onClose={() => setIsNotificationsOpen(false)}
-            notifications={customerVisibleNotifications}
-            onMarkAsRead={handleMarkNotifAsRead}
-          />
-        </Suspense>
+        <LazyViewErrorBoundary viewName="الإشعارات" compact>
+          <Suspense fallback={null}>
+            <NotificationsModal
+              isOpen={isNotificationsOpen}
+              onClose={() => setIsNotificationsOpen(false)}
+              notifications={customerVisibleNotifications}
+              onMarkAsRead={handleMarkNotifAsRead}
+            />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
       {/* AI Assistant Modal (Lazy-loaded on first open, kept mounted afterward to preserve chat) */}
       {(isAIAssistantOpen || hasOpenedAI) && (
-        <Suspense fallback={isAIAssistantOpen ? <SystemGuideModalPropsFallback /> : null}>
-          <AIAssistantModal
-            isOpen={isAIAssistantOpen}
-            onClose={() => setIsAIAssistantOpen(false)}
-            activeShipment={effectiveActiveShipment || activeShipment}
-            settings={settings}
-          />
-        </Suspense>
+        <LazyViewErrorBoundary viewName="المساعد الذكي" compact>
+          <Suspense fallback={isAIAssistantOpen ? <SystemGuideModalPropsFallback /> : null}>
+            <AIAssistantModal
+              isOpen={isAIAssistantOpen}
+              onClose={() => setIsAIAssistantOpen(false)}
+              activeShipment={effectiveActiveShipment || activeShipment}
+              settings={settings}
+            />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
       {/* Expedite Shipment Modal (Lazy-loaded on open) */}
       {isExpediteModalOpen && (
-        <Suspense fallback={null}>
-          <ExpediteShipmentModal
-            isOpen={isExpediteModalOpen}
-            onClose={() => setIsExpediteModalOpen(false)}
-            shipment={activeShipment}
-            customerName={matchedCustomer?.name || activeShipment?.customerName}
-            customerPhone={matchedCustomer?.phone || activeShipment?.phone}
-            settings={settings}
-            onShipmentExpedited={(updated) => {
-              setActiveShipment(updated);
-              TrackingAPI.getEvents(updated.id).then(setActiveEvents);
-              TrackingAPI.getNotifications(updated.id, {
-                phone: matchedCustomer?.phone || activeShipment?.phone || customerPhone,
-                orderId: matchedCustomer?.orderId || activeShipment?.orderId,
-                customerId: matchedCustomer?.id || activeShipment?.customerId,
-              }).then(setNotifications);
-            }}
-          />
-        </Suspense>
+        <LazyViewErrorBoundary viewName="استعجال الشحنة" compact>
+          <Suspense fallback={null}>
+            <ExpediteShipmentModal
+              isOpen={isExpediteModalOpen}
+              onClose={() => setIsExpediteModalOpen(false)}
+              shipment={activeShipment}
+              customerName={matchedCustomer?.name || activeShipment?.customerName}
+              customerPhone={matchedCustomer?.phone || activeShipment?.phone}
+              settings={settings}
+              onShipmentExpedited={(updated) => {
+                setActiveShipment(updated);
+                TrackingAPI.getEvents(updated.id).then(setActiveEvents);
+                TrackingAPI.getNotifications(updated.id, {
+                  phone: matchedCustomer?.phone || activeShipment?.phone || customerPhone,
+                  orderId: matchedCustomer?.orderId || activeShipment?.orderId,
+                  customerId: matchedCustomer?.id || activeShipment?.customerId,
+                }).then(setNotifications);
+              }}
+            />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
       {/* Admin Login Modal (Lazy-loaded on open) */}
       {isAdminLoginOpen && (
-        <Suspense fallback={null}>
-          <AdminLoginModal
-            isOpen={isAdminLoginOpen}
-            onClose={() => {
-              setIsAdminLoginOpen(false);
-              if (!adminUser && currentView === 'admin') {
-                setCurrentView('search');
-                setBottomNavTab('home');
-                if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
-                  try {
-                    history.replaceState(null, '', window.location.pathname);
-                  } catch {}
+        <LazyViewErrorBoundary viewName="تسجيل دخول الإدارة">
+          <Suspense fallback={null}>
+            <AdminLoginModal
+              isOpen={isAdminLoginOpen}
+              onClose={() => {
+                setIsAdminLoginOpen(false);
+                if (!adminUser && currentView === 'admin') {
+                  setCurrentView('search');
+                  setBottomNavTab('home');
+                  if (typeof window !== 'undefined' && window.location.hash.includes('admin')) {
+                    try {
+                      history.replaceState(null, '', window.location.pathname);
+                    } catch {}
+                  }
                 }
-              }
-            }}
-            onLoginSuccess={handleAdminLoginSuccess}
-          />
-        </Suspense>
+              }}
+              onLoginSuccess={handleAdminLoginSuccess}
+            />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
       {/* Customer Usage & Tracking Guide Modal (Lazy-loaded on open) */}
       {isGuideOpen && (
-        <Suspense fallback={null}>
-          <SystemGuideModal
-            isOpen={isGuideOpen}
-            onClose={() => setIsGuideOpen(false)}
-            settings={settings}
-          />
-        </Suspense>
+        <LazyViewErrorBoundary viewName="دليل الاستخدام" compact>
+          <Suspense fallback={null}>
+            <SystemGuideModal
+              isOpen={isGuideOpen}
+              onClose={() => setIsGuideOpen(false)}
+              settings={settings}
+            />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
     </div>

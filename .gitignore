@@ -9,3 +9,4 @@ coverage/
 bun.lock
 package-lock.json
 data/.darp-*
+api/_server.cjs*

@@ -229,6 +229,26 @@ export function resolveConfiguredAdminEmail(config?: ServerAuthConfigRecord | nu
   return cfgEmail || envEmail;
 }
 
+export function hasAdminCredentialsConfigured(config?: ServerAuthConfigRecord | null): {
+  configured: boolean;
+  envConfigured: boolean;
+  appConfigured: boolean;
+} {
+  const envEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const envSecretPresent = Boolean(
+    (process.env.ADMIN_PASSWORD_HASH || '').trim() || (process.env.ADMIN_PASSWORD || '').trim()
+  );
+  const envConfigured = Boolean(envEmail && envSecretPresent);
+  const appConfigured = Boolean(
+    config?.email && config.email.trim() && config?.passwordHash && config.passwordHash.startsWith('scrypt$')
+  );
+  return {
+    configured: envConfigured || appConfigured,
+    envConfigured,
+    appConfigured,
+  };
+}
+
 export function isUsingTransitionalDefaultAuth(_config?: ServerAuthConfigRecord | null): boolean {
   return false;
 }

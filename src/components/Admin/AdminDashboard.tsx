@@ -87,36 +87,60 @@ import { formatArabicDateShort, formatArabicDate, getStatusDetails } from '../..
 import { DEFAULT_STAGE_CONFIG } from '../../data/initialData';
 import { getStageIconComponent, getStageEmoji } from '../../utils/stageIcons';
 import { LazyViewFallback } from '../LazyViewFallback';
+import { LazyViewErrorBoundary } from '../LazyViewErrorBoundary';
+import { retryDynamicImport } from '../../utils/lazyWithRetry';
 
 const UpdateStageModal = lazy(() =>
-  import('./UpdateStageModal').then((m) => ({ default: m.UpdateStageModal }))
+  retryDynamicImport(() =>
+    import('./UpdateStageModal').then((m) => ({ default: m.UpdateStageModal }))
+  )
 );
 const AddShipmentModal = lazy(() =>
-  import('./AddShipmentModal').then((m) => ({ default: m.AddShipmentModal }))
+  retryDynamicImport(() =>
+    import('./AddShipmentModal').then((m) => ({ default: m.AddShipmentModal }))
+  )
 );
 const AddOrderModal = lazy(() =>
-  import('./AddOrderModal').then((m) => ({ default: m.AddOrderModal }))
+  retryDynamicImport(() =>
+    import('./AddOrderModal').then((m) => ({ default: m.AddOrderModal }))
+  )
 );
 const EditShipmentModal = lazy(() =>
-  import('./EditShipmentModal').then((m) => ({ default: m.EditShipmentModal }))
+  retryDynamicImport(() =>
+    import('./EditShipmentModal').then((m) => ({ default: m.EditShipmentModal }))
+  )
 );
 const DeleteShipmentModal = lazy(() =>
-  import('./DeleteShipmentModal').then((m) => ({ default: m.DeleteShipmentModal }))
+  retryDynamicImport(() =>
+    import('./DeleteShipmentModal').then((m) => ({ default: m.DeleteShipmentModal }))
+  )
 );
 const ConsolidatedCustomersModal = lazy(() =>
-  import('./ConsolidatedCustomersModal').then((m) => ({ default: m.ConsolidatedCustomersModal }))
+  retryDynamicImport(() =>
+    import('./ConsolidatedCustomersModal').then((m) => ({
+      default: m.ConsolidatedCustomersModal,
+    }))
+  )
 );
 const CustomerRecordModal = lazy(() =>
-  import('./CustomerRecordModal').then((m) => ({ default: m.CustomerRecordModal }))
+  retryDynamicImport(() =>
+    import('./CustomerRecordModal').then((m) => ({ default: m.CustomerRecordModal }))
+  )
 );
 const AddCustomerModal = lazy(() =>
-  import('./AddCustomerModal').then((m) => ({ default: m.AddCustomerModal }))
+  retryDynamicImport(() =>
+    import('./AddCustomerModal').then((m) => ({ default: m.AddCustomerModal }))
+  )
 );
 const ShipmentAnalyticsReports = lazy(() =>
-  import('./ShipmentAnalyticsReports').then((m) => ({ default: m.ShipmentAnalyticsReports }))
+  retryDynamicImport(() =>
+    import('./ShipmentAnalyticsReports').then((m) => ({ default: m.ShipmentAnalyticsReports }))
+  )
 );
 const SystemStressTestModal = lazy(() =>
-  import('./SystemStressTestModal').then((m) => ({ default: m.SystemStressTestModal }))
+  retryDynamicImport(() =>
+    import('./SystemStressTestModal').then((m) => ({ default: m.SystemStressTestModal }))
+  )
 );
 
 interface AdminDashboardProps {
@@ -2425,9 +2449,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* TAB: REPORTS & ANALYTICS VISUALIZER (Recharts, Lazy-loaded) */}
       {activeTab === 'reports' && (
-        <Suspense fallback={<LazyViewFallback label="جاري تحميل تقارير وتحليلات الشحن..." />}>
-          <ShipmentAnalyticsReports shipments={shipments} />
-        </Suspense>
+        <LazyViewErrorBoundary viewName="تقارير وتحليلات الشحن">
+          <Suspense fallback={<LazyViewFallback label="جاري تحميل تقارير وتحليلات الشحن..." />}>
+            <ShipmentAnalyticsReports shipments={shipments} />
+          </Suspense>
+        </LazyViewErrorBoundary>
       )}
 
       {/* TAB 2: CUSTOMERS RECORDS */}

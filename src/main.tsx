@@ -26,6 +26,19 @@ if (typeof window !== 'undefined') {
       event.stopImmediatePropagation();
     }
   });
+
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    try {
+      const key = 'darp_vite_preload_reloaded';
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        window.location.reload();
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  });
 }
 
 // Safe service worker handling (ensures AI Studio iframe preview never gets blocked)

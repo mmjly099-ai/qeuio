@@ -107,7 +107,7 @@ function initResilientFirestore(): Firestore {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -187,11 +187,38 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const msg = error instanceof Error ? error.message : String(error || '');
+    const isOfflineOrTimeout =
+      msg.includes('the client is offline') ||
+      isTimeoutError(error) ||
+      isTransientNetworkError(error);
+    if (!isOfflineOrTimeout) return;
+
+    try {
+      await restGetDocument('test', 'connection', {
+        requireAuth: false,
+        timeoutMs: 4500,
+      });
+      markSdkStreamStalled();
+      console.warn(
+        '[Firestore Sync] SDK streaming channel timed out; using stateless Firestore REST transport.'
+      );
+    } catch (restError) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      if (!isTransientNetworkError(restError) && !isTimeoutError(restError)) {
+        console.error('Please check your Firebase configuration.');
+      } else {
+        markSdkStreamStalled();
+        console.warn('[Firestore Sync] Cloud Firestore backend temporarily unreachable.');
+      }
     }
   }
 }
@@ -313,6 +340,14 @@ async function readDocResilient(
     throw new Error('the client is offline');
   }
 
+  if (shouldPreferRestTransport()) {
+    return await restGetDocument(collectionName, docId, {
+      auth,
+      requireAuth,
+      timeoutMs: restTimeoutMs,
+    });
+  }
+
   const ref = doc(db, collectionName, docId);
   try {
     const snap = await Promise.race([
@@ -423,6 +458,16 @@ async function listCollectionResilient(
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('the client is offline');
+  }
+
+  if (shouldPreferRestTransport()) {
+    return await restListCollection(collectionName, {
+      auth,
+      requireAuth,
+      pageSize,
+      maxPages,
+      timeoutMs: restTimeoutMs,
+    });
   }
 
   try {

@@ -174,10 +174,36 @@ export default defineConfig(() => {
         },
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'motion/react',
+        'recharts',
+        'leaflet',
+        'react-markdown',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+      ],
+    },
     server: {
       // HMR is disabled in AI Studio cloud iframe environment per runtime constraints
       hmr: false,
       watch: null,
+      warmup: {
+        clientFiles: [
+          './src/main.tsx',
+          './src/App.tsx',
+          './src/components/Admin/AdminDashboard.tsx',
+          './src/components/MyShipments/MyShipmentsView.tsx',
+          './src/components/CustomerService/CustomerServiceView.tsx',
+        ],
+      },
     },
   };
 });

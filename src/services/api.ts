@@ -3736,6 +3736,73 @@ export const TrackingAPI = {
     return withTimestamp;
   },
 
+  async getAdminAuthStatus(): Promise<{
+    configured: boolean;
+    envConfigured: boolean;
+    runtime?: string;
+  }> {
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (!res.ok) {
+        return { configured: true, envConfigured: false };
+      }
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.configured === 'boolean') {
+        return {
+          configured: data.configured,
+          envConfigured: Boolean(data.envConfigured),
+          runtime: typeof data.runtime === 'string' ? data.runtime : undefined,
+        };
+      }
+    } catch {
+      // Default safely to standard login screen if status check fails transiently
+    }
+    return { configured: true, envConfigured: false };
+  },
+
+  async setupAdmin(email: string, password: string): Promise<AdminUser> {
+    const inputEmail = email.trim().toLowerCase();
+    const inputPass = password.trim();
+
+    if (!inputEmail || !inputPass || inputPass.length < 8) {
+      throw new Error('يرجى إدخال البريد الإلكتروني وكلمة مرور لا تقل عن 8 خانات.');
+    }
+
+    let res: Response;
+    try {
+      res = await fetch('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: inputEmail, password: inputPass }),
+      });
+    } catch {
+      throw new Error(
+        'تعذر الاتصال بخادم المصادقة. تأكد من اتصالك بالإنترنت وتشغيل واجهة API ثم أعد المحاولة.'
+      );
+    }
+
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.success && data?.token) {
+      const user: AdminUser = {
+        id: data.user?.id || 'admin-01',
+        email: data.user?.email || inputEmail,
+        name: data.user?.name || 'مالك ومدير Darp',
+        role: 'admin',
+        token: data.token,
+      };
+      LocalStore.setAdminAuth(user);
+      return user;
+    }
+
+    if (res.status >= 500 && !data?.error) {
+      throw new Error(
+        `تعذر إتمام تهيئة الإدارة بسبب خطأ في خادم API (${res.status}). تأكد من إعدادات النشر ومتغيرات البيئة.`
+      );
+    }
+
+    throw new Error(data?.error || 'تعذر تهيئة حساب الإدارة.');
+  },
+
   async loginAdmin(email: string, password: string): Promise<AdminUser> {
     const inputEmail = email.trim().toLowerCase();
     const inputPass = password;
@@ -3744,11 +3811,19 @@ export const TrackingAPI = {
       throw new Error('البريد الإلكتروني وكلمة المرور مطلوبة');
     }
 
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: inputEmail, password: inputPass }),
-    });
+    let res: Response;
+    try {
+      res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: inputEmail, password: inputPass }),
+      });
+    } catch {
+      throw new Error(
+        'تعذر الاتصال بخادم المصادقة. تأكد من اتصالك بالإنترنت وعمل واجهة /api/auth/login ثم أعد المحاولة.'
+      );
+    }
+
     const data = await res.json().catch(() => null);
 
     if (res.ok && data?.success && data?.token) {
@@ -3761,6 +3836,12 @@ export const TrackingAPI = {
       };
       LocalStore.setAdminAuth(user);
       return user;
+    }
+
+    if (res.status >= 500 && !data?.error) {
+      throw new Error(
+        `خادم المصادقة غير متاح حالياً (HTTP ${res.status}). يرجى التحقق من نشر الخادم ومتغيرات البيئة.`
+      );
     }
 
     throw new Error(data?.error || 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
