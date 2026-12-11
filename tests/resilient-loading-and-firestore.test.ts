@@ -51,13 +51,15 @@ describe('Resilient Lazy Module Loading & Firestore Connection Configuration', (
     expect(viteSrc).toContain("'firebase/firestore'");
   });
 
-  it('5. firebase.ts uses auto-detected long polling and REST verification fallback in testConnection', () => {
+  it('5. firebase.ts uses forced long polling and pre-10s disableNetwork + REST failover', () => {
     const firebaseSrc = fs.readFileSync(path.join(process.cwd(), 'src/services/firebase.ts'), 'utf-8');
-    expect(firebaseSrc).toContain('experimentalAutoDetectLongPolling: true');
-    expect(firebaseSrc).not.toContain('experimentalForceLongPolling: true');
+    expect(firebaseSrc).toContain('experimentalForceLongPolling: true');
+    expect(firebaseSrc).not.toContain('experimentalAutoDetectLongPolling: true');
     expect(firebaseSrc).toContain("getDocFromServer(doc(db, 'test', 'connection'))");
+    expect(firebaseSrc).toContain('disableNetwork(db)');
     expect(firebaseSrc).toContain("restGetDocument('test', 'connection'");
     expect(firebaseSrc).toContain('markSdkStreamStalled()');
+    expect(firebaseSrc).toContain("readDocResilient(SETTINGS_COLLECTION, 'store_config'");
   });
 
   it('6. App.tsx wraps lazy views and modals in LazyViewErrorBoundary', () => {

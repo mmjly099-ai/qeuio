@@ -27,6 +27,7 @@ import {
   documentId,
   getCountFromServer,
   runTransaction,
+  disableNetwork,
   type Firestore,
   type QueryConstraint,
 } from 'firebase/firestore';
@@ -100,14 +101,14 @@ export const FIREBASE_ENV_IDENTITY = Object.freeze({
   authDomain: String(firebaseConfig.authDomain || ''),
 });
 
-// Initialize Firebase client with auto-detected long polling to prevent WebChannel stalls in iframes/high-latency networks
+// Force long polling immediately instead of buffered chunked streaming (prevents 10s WebChannel stalls in iframes/proxies)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 function initResilientFirestore(): Firestore {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -117,6 +118,11 @@ function initResilientFirestore(): Firestore {
 }
 export const db = initResilientFirestore();
 verifyFirestoreDatabaseId(db);
+
+function switchToRestTransport(): void {
+  markSdkStreamStalled();
+  disableNetwork(db).catch(() => {});
+}
 export const auth = getAuth(app);
 if (typeof window !== 'undefined') {
   setPersistence(auth, browserLocalPersistence).catch(() => {});
@@ -190,24 +196,16 @@ export async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return;
   }
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error || '');
-    const isOfflineOrTimeout =
-      msg.includes('the client is offline') ||
-      isTimeoutError(error) ||
-      isTransientNetworkError(error);
-    if (!isOfflineOrTimeout) return;
-
+  const verifyViaRest = async (reason?: string) => {
     try {
       await restGetDocument('test', 'connection', {
         requireAuth: false,
-        timeoutMs: 4500,
+        timeoutMs: 4000,
       });
-      markSdkStreamStalled();
+      switchToRestTransport();
       console.warn(
-        '[Firestore Sync] SDK streaming channel timed out; using stateless Firestore REST transport.'
+        reason ||
+          '[Firestore Sync] SDK streaming channel stalled; using stateless Firestore REST transport.'
       );
     } catch (restError) {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -216,10 +214,35 @@ export async function testConnection(): Promise<void> {
       if (!isTransientNetworkError(restError) && !isTimeoutError(restError)) {
         console.error('Please check your Firebase configuration.');
       } else {
-        markSdkStreamStalled();
+        switchToRestTransport();
         console.warn('[Firestore Sync] Cloud Firestore backend temporarily unreachable.');
       }
     }
+  };
+
+  if (shouldPreferRestTransport()) {
+    await verifyViaRest();
+    return;
+  }
+
+  try {
+    await Promise.race([
+      getDocFromServer(doc(db, 'test', 'connection')),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Firestore connection test timeout')), 5500)
+      ),
+    ]);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error || '');
+    const isOfflineOrTimeout =
+      msg.includes('the client is offline') ||
+      isTimeoutError(error) ||
+      isTransientNetworkError(error);
+    if (!isOfflineOrTimeout) return;
+
+    // Halt the WebChannel watch stream before @firebase/firestore's 10s OnlineStateTracker timer fires
+    switchToRestTransport();
+    await verifyViaRest();
   }
 }
 
@@ -273,7 +296,7 @@ async function writeDocResilient(
     throw new Error(`Quota exceeded: ${QUOTA_EXCEEDED_USER_MSG}`);
   }
   const merge = options?.merge ?? false;
-  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 8000;
+  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 6000;
   const restTimeoutMs = options?.restTimeoutMs ?? 18000;
 
   if (shouldPreferRestTransport()) {
@@ -303,8 +326,8 @@ async function writeDocResilient(
       markQuotaExceeded();
       throw err;
     }
-    if (!isTimeoutError(err)) throw err;
-    markSdkStreamStalled();
+    if (!isTimeoutError(err) && !isTransientNetworkError(err)) throw err;
+    switchToRestTransport();
     console.warn(
       `[Firestore Sync] SDK write stream stalled on ${collectionName}/${docId}; switching to stateless REST transport.`
     );
@@ -333,7 +356,7 @@ async function readDocResilient(
 ): Promise<Record<string, any> | null> {
   const requireAuth = options?.requireAuth ?? false;
   const fromServer = options?.fromServer ?? false;
-  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 9000;
+  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 5500;
   const restTimeoutMs = options?.restTimeoutMs ?? 12000;
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -358,8 +381,8 @@ async function readDocResilient(
     ]);
     return snap.exists() ? (snap.data() as Record<string, any>) : null;
   } catch (err) {
-    if (!isTimeoutError(err)) throw err;
-    markSdkStreamStalled();
+    if (!isTimeoutError(err) && !isTransientNetworkError(err)) throw err;
+    switchToRestTransport();
     console.warn(
       `[Firestore Sync] SDK read stream stalled on ${collectionName}/${docId}; switching to stateless REST transport.`
     );
@@ -382,7 +405,7 @@ async function listCollectionPageSdk(
   }
 ): Promise<PaginatedQueryResult<Record<string, any>>> {
   const pageSize = Math.min(200, Math.max(1, options?.pageSize ?? DEFAULT_FIRESTORE_PAGE_SIZE));
-  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 10000;
+  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 6000;
   const direction = options?.direction ?? 'asc';
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -451,7 +474,7 @@ async function listCollectionResilient(
   }
 ): Promise<Record<string, any>[]> {
   const requireAuth = options?.requireAuth ?? true;
-  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 10000;
+  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 6000;
   const restTimeoutMs = options?.restTimeoutMs ?? 15000;
   const pageSize = Math.min(200, Math.max(1, options?.pageSize ?? DEFAULT_FIRESTORE_PAGE_SIZE));
   const maxPages = Math.min(100, Math.max(1, options?.maxPages ?? 40));
@@ -482,8 +505,8 @@ async function listCollectionResilient(
     );
     return res.items;
   } catch (err) {
-    if (!isTimeoutError(err)) throw err;
-    markSdkStreamStalled();
+    if (!isTimeoutError(err) && !isTransientNetworkError(err)) throw err;
+    switchToRestTransport();
     console.warn(
       `[Firestore Sync] SDK list stream stalled on ${collectionName}; switching to stateless REST transport.`
     );
@@ -502,7 +525,7 @@ async function deleteDocResilient(
   docId: string,
   options?: { sdkTimeoutMs?: number; restTimeoutMs?: number }
 ): Promise<void> {
-  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 8000;
+  const sdkTimeoutMs = options?.sdkTimeoutMs ?? 6000;
   const restTimeoutMs = options?.restTimeoutMs ?? 12000;
 
   if (shouldPreferRestTransport()) {
@@ -519,8 +542,8 @@ async function deleteDocResilient(
       ),
     ]);
   } catch (err) {
-    if (!isTimeoutError(err)) throw err;
-    markSdkStreamStalled();
+    if (!isTimeoutError(err) && !isTransientNetworkError(err)) throw err;
+    switchToRestTransport();
     await restDeleteDocument(collectionName, docId, { auth, timeoutMs: restTimeoutMs });
   }
 }
@@ -1153,7 +1176,7 @@ let inFlightAllCustomersPromise: Promise<Customer[]> | null = null;
 
 // Single centralized bounded onSnapshot hub for /shipments (shared across App.tsx & AdminDashboard.tsx)
 const sharedShipmentSyncHub = createShipmentSyncHub({
-  canSubscribe: () => hasVerifiedFirebaseAdminAuth(),
+  canSubscribe: () => hasVerifiedFirebaseAdminAuth() && !shouldPreferRestTransport(),
   liveLimit: DEFAULT_LIVE_SHIPMENTS_LIMIT,
   attachSource: (onData, onError, liveLimit) => {
     const colRef = collection(db, SHIPMENTS_COLLECTION);
@@ -1182,6 +1205,10 @@ const sharedShipmentSyncHub = createShipmentSyncHub({
     );
   },
   onError: (error) => {
+    if (isTimeoutError(error) || isTransientNetworkError(error)) {
+      switchToRestTransport();
+      return;
+    }
     handleFirestoreError(error, OperationType.GET, SHIPMENTS_COLLECTION);
   },
 });
@@ -1287,8 +1314,16 @@ export const FirebaseStore = {
     if (!options?.force && cachedShipmentsCountEntry && Date.now() < cachedShipmentsCountEntry.expiresAt) {
       return cachedShipmentsCountEntry.value;
     }
+    if (shouldPreferRestTransport()) {
+      return cachedShipmentsCountEntry ? cachedShipmentsCountEntry.value : null;
+    }
     try {
-      const snap = await getCountFromServer(collection(db, SHIPMENTS_COLLECTION));
+      const snap = await Promise.race([
+        getCountFromServer(collection(db, SHIPMENTS_COLLECTION)),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Firestore count timeout')), 5500)
+        ),
+      ]);
       const count = snap.data().count;
       cachedShipmentsCountEntry = { value: count, expiresAt: Date.now() + SHIPMENTS_COUNT_TTL_MS };
       return count;
@@ -1314,7 +1349,7 @@ export const FirebaseStore = {
           requireAuth: true,
           pageSize: DEFAULT_FIRESTORE_PAGE_SIZE,
           maxPages: 40,
-          sdkTimeoutMs: 10000,
+          sdkTimeoutMs: 6000,
           restTimeoutMs: 15000,
         });
         const list: Shipment[] = [];
@@ -2236,17 +2271,17 @@ export const FirebaseStore = {
               tx.set(ref, sanitizeForFirestore(cleaned), { merge: true });
             }),
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('Firestore transaction timeout')), 10000)
+              setTimeout(() => reject(new Error('Firestore transaction timeout')), 6500)
             ),
           ]);
         } catch (txErr) {
           if (txErr instanceof ShipmentVersionConflictError) {
             throw txErr;
           }
-          if (!isTimeoutError(txErr)) {
+          if (!isTimeoutError(txErr) && !isTransientNetworkError(txErr)) {
             throw txErr;
           }
-          markSdkStreamStalled();
+          switchToRestTransport();
           console.warn(`[Firestore Sync] Transaction timed out on ${path}; switching to conflict-checked REST write.`);
           await runRestCheckedWrite();
         }
@@ -2615,7 +2650,6 @@ export const FirebaseStore = {
     }
     const path = `${SETTINGS_COLLECTION}/store_config`;
     try {
-      const docRef = doc(db, SETTINGS_COLLECTION, 'store_config');
       const clean = sanitizeForFirestore({
         ...settings,
         storeName: clampString(settings.storeName, 120) || 'Darp',
@@ -2627,7 +2661,11 @@ export const FirebaseStore = {
       if (fp && fp === lastSyncedSettingsFingerprint) {
         return; // B4-B: No-op write skipped (0 Firestore writes)
       }
-      await setDoc(docRef, clean, { merge: true });
+      await writeDocResilient(SETTINGS_COLLECTION, 'store_config', clean, {
+        merge: true,
+        sdkTimeoutMs: 6000,
+        restTimeoutMs: 12000,
+      });
       lastSyncedSettingsFingerprint = fp;
       cachedSettingsEntry = { value: clean as StoreSettings, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
     } catch (error) {
@@ -2644,10 +2682,13 @@ export const FirebaseStore = {
     }
     const path = `${SETTINGS_COLLECTION}/store_config`;
     try {
-      const docRef = doc(db, SETTINGS_COLLECTION, 'store_config');
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const data = snap.data() as StoreSettings;
+      const raw = await readDocResilient(SETTINGS_COLLECTION, 'store_config', {
+        requireAuth: false,
+        sdkTimeoutMs: 5000,
+        restTimeoutMs: 6000,
+      });
+      if (raw) {
+        const data = raw as StoreSettings;
         if (!data.storeName || data.storeName === 'TOP STORE' || data.storeName === 'توب ستور') {
           data.storeName = 'Darp';
         }
@@ -2661,6 +2702,9 @@ export const FirebaseStore = {
       cachedSettingsEntry = { value: null, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
       return null;
     } catch (error) {
+      if (isTimeoutError(error) || isTransientNetworkError(error)) {
+        return cachedSettingsEntry ? cachedSettingsEntry.value : null;
+      }
       handleFirestoreError(error, OperationType.GET, path);
     }
   },
@@ -2761,7 +2805,6 @@ export const FirebaseStore = {
     const docId = rawId.replace(/[^a-zA-Z0-9_\-]/g, '-').slice(0, 128) || `cust-${Date.now()}`;
     const path = `${CUSTOMERS_COLLECTION}/${docId}`;
     try {
-      const docRef = doc(db, CUSTOMERS_COLLECTION, docId);
       const clean = sanitizeForFirestore({
         ...customer,
         id: docId,
@@ -2777,7 +2820,7 @@ export const FirebaseStore = {
       if (fp && lastSyncedCustomerFingerprints.get(docId) === fp) {
         return; // B4-B: Unchanged customer — skip redundant Firestore write
       }
-      await setDoc(docRef, clean, { merge: true });
+      await writeDocResilient(CUSTOMERS_COLLECTION, docId, clean, { merge: true });
       lastSyncedCustomerFingerprints.set(docId, fp);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -2808,8 +2851,7 @@ export const FirebaseStore = {
     const docId = idOrPhone.replace(/[^a-zA-Z0-9_\-]/g, '-').slice(0, 128);
     const path = `${CUSTOMERS_COLLECTION}/${docId}`;
     try {
-      const docRef = doc(db, CUSTOMERS_COLLECTION, docId);
-      await deleteDoc(docRef);
+      await deleteDocResilient(CUSTOMERS_COLLECTION, docId);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
     }
@@ -2857,8 +2899,9 @@ export const FirebaseStore = {
     }
     const path = `${POINTS_LEDGER_COLLECTION}/${entry.id}`;
     try {
-      const docRef = doc(db, POINTS_LEDGER_COLLECTION, entry.id);
-      await setDoc(docRef, sanitizeForFirestore(entry), { merge: true });
+      await writeDocResilient(POINTS_LEDGER_COLLECTION, entry.id, sanitizeForFirestore(entry), {
+        merge: true,
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -2899,8 +2942,9 @@ export const FirebaseStore = {
     }
     const path = `${REWARDS_COLLECTION}/${reward.id}`;
     try {
-      const docRef = doc(db, REWARDS_COLLECTION, reward.id);
-      await setDoc(docRef, sanitizeForFirestore(reward), { merge: true });
+      await writeDocResilient(REWARDS_COLLECTION, reward.id, sanitizeForFirestore(reward), {
+        merge: true,
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -2913,8 +2957,7 @@ export const FirebaseStore = {
     }
     const path = `${REWARDS_COLLECTION}/${id}`;
     try {
-      const docRef = doc(db, REWARDS_COLLECTION, id);
-      await deleteDoc(docRef);
+      await deleteDocResilient(REWARDS_COLLECTION, id);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }
@@ -2958,8 +3001,9 @@ export const FirebaseStore = {
     }
     const path = `${REDEMPTIONS_COLLECTION}/${redemption.id}`;
     try {
-      const docRef = doc(db, REDEMPTIONS_COLLECTION, redemption.id);
-      await setDoc(docRef, sanitizeForFirestore(redemption), { merge: true });
+      await writeDocResilient(REDEMPTIONS_COLLECTION, redemption.id, sanitizeForFirestore(redemption), {
+        merge: true,
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -3051,8 +3095,9 @@ export const FirebaseStore = {
     }
     const path = `${REFERRALS_COLLECTION}/${referral.id}`;
     try {
-      const docRef = doc(db, REFERRALS_COLLECTION, referral.id);
-      await setDoc(docRef, sanitizeForFirestore(referral), { merge: true });
+      await writeDocResilient(REFERRALS_COLLECTION, referral.id, sanitizeForFirestore(referral), {
+        merge: true,
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -3061,13 +3106,16 @@ export const FirebaseStore = {
   async getLoyaltySettings(): Promise<LoyaltySettings | null> {
     const path = `${LOYALTY_SETTINGS_COLLECTION}/loyalty_config`;
     try {
-      const docRef = doc(db, LOYALTY_SETTINGS_COLLECTION, 'loyalty_config');
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        return snap.data() as LoyaltySettings;
-      }
-      return null;
+      const raw = await readDocResilient(LOYALTY_SETTINGS_COLLECTION, 'loyalty_config', {
+        requireAuth: false,
+        sdkTimeoutMs: 5000,
+        restTimeoutMs: 6000,
+      });
+      return raw ? (raw as LoyaltySettings) : null;
     } catch (err) {
+      if (isTimeoutError(err) || isTransientNetworkError(err)) {
+        return null;
+      }
       handleFirestoreError(err, OperationType.GET, path);
     }
   },
@@ -3079,8 +3127,9 @@ export const FirebaseStore = {
     }
     const path = `${LOYALTY_SETTINGS_COLLECTION}/loyalty_config`;
     try {
-      const docRef = doc(db, LOYALTY_SETTINGS_COLLECTION, 'loyalty_config');
-      await setDoc(docRef, sanitizeForFirestore(settings), { merge: true });
+      await writeDocResilient(LOYALTY_SETTINGS_COLLECTION, 'loyalty_config', sanitizeForFirestore(settings), {
+        merge: true,
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
