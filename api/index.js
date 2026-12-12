@@ -1,18 +1,5 @@
 'use strict';
 
-// Ensure Vercel Node File Tracer bundles runtime external packages required by _server.cjs
-if (false) {
-  require('dotenv/config');
-  require('express');
-  require('firebase-admin/app');
-  require('firebase-admin/auth');
-  require('@google/genai');
-  require('drizzle-orm');
-  require('drizzle-orm/node-postgres');
-  require('drizzle-orm/pg-core');
-  require('pg');
-}
-
 let app;
 try {
   const mod = require('./_server.cjs');
@@ -23,12 +10,17 @@ try {
     app = fallbackMod.default || fallbackMod;
   } catch (fallbackErr) {
     console.error('Failed to load bundled Express app:', primaryErr, fallbackErr);
+    const errCode =
+      (primaryErr && typeof primaryErr.code === 'string' && /^[A-Z0-9_]+$/.test(primaryErr.code)
+        ? primaryErr.code
+        : null) || 'SERVER_LOAD_FAILED';
     app = (_req, res) => {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(
         JSON.stringify({
           error: 'تعذر تشغيل خادم API.',
+          code: errCode,
         })
       );
     };

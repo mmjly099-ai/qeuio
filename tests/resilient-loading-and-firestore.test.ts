@@ -131,5 +131,19 @@ describe('Resilient Lazy Module Loading & Firestore Connection Configuration', (
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('8. Vercel build bundles api/_server.cjs self-contained without dead if(false) requires', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf-8'));
+    const buildScript: string = pkg.scripts?.build || '';
+    expect(buildScript).toContain('--outfile=api/_server.cjs');
+    const apiServerSegment = buildScript.split('&&').find((s) => s.includes('api/_server.cjs')) || '';
+    expect(apiServerSegment).not.toContain('--packages=external');
+    expect(apiServerSegment).toContain('--external:pg-native');
+    expect(apiServerSegment).toContain('--external:vite');
+
+    const apiIndexSrc = fs.readFileSync(path.join(process.cwd(), 'api/index.js'), 'utf-8');
+    expect(apiIndexSrc).not.toContain('if (false)');
+    expect(apiIndexSrc).toContain("require('./_server.cjs')");
+  });
 });
 
