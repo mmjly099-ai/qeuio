@@ -153,7 +153,21 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
   const [inlineSilent, setInlineSilent] = useState<boolean>(true);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
-  // Master Consolidated Control, Schedule, Notification Status & Audit Logs state
+  const [isMasterPanelCollapsed, setIsMasterPanelCollapsed] = useState<boolean>(false);
+  const [inlineDraft, setInlineDraft] = useState<{
+    targetId: string;
+    name: string;
+    phone: string;
+    customerOrderNumber: string;
+    orderLocation: string;
+    shipmentSource: string;
+    packageDetails: string;
+    itemsCount: string;
+    totalAmount: string;
+    paidAmount: string;
+    notes: string;
+    excludeFromAutoSync: boolean;
+  } | null>(null);
   const [consolidatedMetrics, setConsolidatedMetrics] = useState<(ConsolidatedShipmentMetrics & { auditLogs?: AuditLog[] }) | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [isLoadingMetrics, setIsLoadingMetrics] = useState(false);
@@ -214,6 +228,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     setFormValidationNotice(null);
     setConfirmRemoveId(null);
     setEditingCustomerStageId(null);
+    setInlineDraft(null);
     setIsBulkModalOpen(false);
     setShowMasterConfirmModal(false);
     setIndividualUpdateTarget(null);
@@ -787,6 +802,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       const stageConf = DEFAULT_STAGE_CONFIG.find((s) => s.stageNumber === targetStageNum) || DEFAULT_STAGE_CONFIG[0];
       const nextStageName = isDelivered ? 'تم التسليم بنجاح' : (updatedCust.currentStage || stageConf.stageName);
 
+      const shouldKeepPrimaryOverride = Boolean(
+        updatedCust.excludeFromAutoSync &&
+          (shipment.additionalCustomers?.length || 0) > 0 &&
+          targetStageNum !== shipment.currentStageNumber
+      );
+
       const primaryUpdates: Partial<Shipment> = {
         customerName: updatedCust.name,
         phone: updatedCust.phone,
@@ -804,14 +825,54 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         remainingAmount: updatedCust.remainingAmount !== undefined ? updatedCust.remainingAmount : shipment.remainingAmount,
         commissionAmount: updatedCust.commissionAmount !== undefined ? updatedCust.commissionAmount : shipment.commissionAmount,
         shippingCostAmount: updatedCust.shippingCostAmount !== undefined ? updatedCust.shippingCostAmount : shipment.shippingCostAmount,
-        notes: updatedCust.notes !== undefined ? updatedCust.notes : shipment.notes,
-        currentStageNumber: targetStageNum,
-        currentStage: nextStageName,
-        currentLocation: stageConf.location || shipment.currentLocation,
-        status: nextStatus,
+        notes: updatedCust.notes !== undefined ? updatedCust.notes : (updatedCust.packageDetails !== undefined ? updatedCust.packageDetails : shipment.notes),
+        currentStageNumber: shouldKeepPrimaryOverride ? shipment.currentStageNumber : targetStageNum,
+        currentStage: shouldKeepPrimaryOverride ? shipment.currentStage : nextStageName,
+        currentLocation: shouldKeepPrimaryOverride ? shipment.currentLocation : (stageConf.location || shipment.currentLocation),
+        status: shouldKeepPrimaryOverride ? shipment.status : nextStatus,
         controlMode: nextStatus === 'paused' ? 'paused' : (shipment.controlMode === 'paused' ? 'automatic' : shipment.controlMode),
-        stages: rebuiltPrimaryStages,
-        ...(isDelivered
+        stages: shouldKeepPrimaryOverride ? shipment.stages : rebuiltPrimaryStages,
+        primaryOrderOverride: shouldKeepPrimaryOverride
+          ? {
+              ...(shipment.primaryOrderOverride || {}),
+              id: shipment.primaryOrderOverride?.id || shipment.orderId || `ord-${shipment.id}-primary`,
+              orderId: shipment.primaryOrderOverride?.orderId || shipment.orderId || `ord-${shipment.id}-primary`,
+              shipmentId: shipment.id,
+              masterTrackingNumber: shipment.trackingNumber,
+              customerId: shipment.customerId || 'primary',
+              customerName: updatedCust.name,
+              customerPhone: updatedCust.phone,
+              orderNumber: updatedCust.customerOrderNumber ?? shipment.customerOrderNumber ?? shipment.orderNumber ?? shipment.trackingNumber,
+              isPrimary: true,
+              currentStageNumber: targetStageNum,
+              currentStage: nextStageName,
+              status: nextStatus,
+              isDelivered,
+              deliveryDate: isDelivered ? (updatedCust.deliveryDate || now) : undefined,
+              stages: rebuiltPrimaryStages,
+              stageStartedAt: rebuiltPrimaryStages.find((st) => st.stageNumber === targetStageNum)?.startedAt || now,
+              stageEstimatedAt: rebuiltPrimaryStages.find((st) => st.stageNumber === targetStageNum)?.estimatedAt || null,
+              stageCompletedAt: isDelivered ? now : null,
+              stageDurationDays: stageConf.durationDays || 1,
+              orderLocation: updatedCust.orderLocation || shipment.orderLocation || shipment.destination,
+              shipmentSource: updatedCust.shipmentSource || shipment.shipmentSource || 'SHEIN',
+              packageDetails: updatedCust.packageDetails ?? shipment.notes,
+              itemsCount: updatedCust.itemsCount !== undefined ? updatedCust.itemsCount : shipment.piecesCount,
+              totalAmount: updatedCust.totalAmount !== undefined ? updatedCust.totalAmount : shipment.totalAmount,
+              paidAmount: updatedCust.paidAmount !== undefined ? updatedCust.paidAmount : shipment.paidAmount,
+              remainingAmount: updatedCust.remainingAmount !== undefined ? updatedCust.remainingAmount : shipment.remainingAmount,
+              notes: updatedCust.notes !== undefined ? updatedCust.notes : shipment.notes,
+              isExceptionalOverride: true,
+              exceptionalOverrideAt: now,
+              exceptionalOverrideBy: currentUser?.name || 'مدير النظام',
+              exceptionalNote: updatedCust.notes,
+              differsFromMasterStage: targetStageNum !== shipment.currentStageNumber,
+              excludeFromAutoSync: true,
+              createdAt: shipment.primaryOrderOverride?.createdAt || shipment.createdAt || now,
+              updatedAt: now,
+            }
+          : undefined,
+        ...(isDelivered && !shouldKeepPrimaryOverride
           ? {
               deliveredAt: shipment.deliveredAt || now,
               deliveryDate: updatedCust.deliveryDate || shipment.deliveryDate || now,
@@ -824,7 +885,10 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         ...primaryUpdates,
         updatedAt: now,
       };
-      if (!isDelivered) {
+      if (!shouldKeepPrimaryOverride) {
+        delete updatedShipment.primaryOrderOverride;
+      }
+      if (!isDelivered && !shouldKeepPrimaryOverride) {
         delete updatedShipment.deliveredAt;
         delete updatedShipment.deliveryDate;
       }
@@ -1432,7 +1496,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                 initial={{ opacity: 0, y: -10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -10 }}
-                className="mx-4 sm:mx-6 mt-3 p-3 rounded-2xl bg-white border border-[#C5A059] text-[#1A3668] text-xs font-bold flex items-center justify-between gap-2 shadow-xs"
+                className="mx-4 sm:mx-6 mt-3 p-3 rounded-2xl bg-white border border-[#C5A059] text-[#1A3668] text-xs font-bold flex items-center justify-between gap-2 shadow-xs shrink-0"
               >
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#C5A059] shrink-0" />
@@ -1846,7 +1910,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         {activeTab === 'list' && (
           <div className="flex-1 flex flex-col min-h-0 bg-[#F3F4F6]">
             {/* Search Toolbar & Quick Add Trigger */}
-            <div className="p-3.5 sm:p-4 bg-white border-b border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shrink-0">
+            <div className="p-3 sm:p-4 bg-white border-b border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 shrink-0">
               <div className="relative flex-1">
                 <input
                   type="text"
@@ -1858,205 +1922,235 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                 <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               </div>
 
-              <button
-                type="button"
-                onClick={() => setActiveTab('editor')}
-                className="h-10 px-4 rounded-xl bg-[#1A3668] hover:bg-[#152c54] text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs shrink-0"
-              >
-                <Plus className="w-4 h-4 text-[#C5A059]" />
-                <span>+ فتح محرر إضافة عميل جديد</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setIsMasterPanelCollapsed((v) => !v)}
+                  className="h-10 px-3 rounded-xl bg-[#F3F4F6] hover:bg-slate-200 text-[#1A3668] border border-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  title={isMasterPanelCollapsed ? 'إظهار لوحة التحكم المركزي والمؤشرات' : 'طي لوحة التحكم لتوسيع قائمة العملاء'}
+                >
+                  <ChevronDown className={`w-4 h-4 text-[#C5A059] transition-transform ${isMasterPanelCollapsed ? '' : 'rotate-180'}`} />
+                  <span>{isMasterPanelCollapsed ? 'عرض التحكم المركزي' : 'طي التحكم المركزي'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('editor')}
+                  className="h-10 px-4 rounded-xl bg-[#1A3668] hover:bg-[#152c54] text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                >
+                  <Plus className="w-4 h-4 text-[#C5A059]" />
+                  <span>+ إضافة عميل جديد</span>
+                </button>
+              </div>
             </div>
 
-            {/* Master Consolidated Control, Schedule, Notification Status & Audit Log Card */}
-            <div className="mx-4 sm:mx-6 mt-4 p-4 sm:p-5 rounded-3xl bg-white border-2 border-[#1A3668]/20 shadow-sm space-y-4 text-right shrink-0">
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-[#1A3668] text-[#C5A059] flex items-center justify-center shrink-0">
-                    <ShieldCheck className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h4 className="text-xs sm:text-sm font-black text-[#1A3668]">
-                        التحكم المركزي والمزامنة الموحدة للشحنة المجمعة
-                      </h4>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
-                          liveMetricsSummary.syncStatus === 'synced'
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                            : 'bg-amber-50 text-amber-800 border-amber-300'
-                        }`}
-                      >
-                        {liveMetricsSummary.syncStatus === 'synced'
-                          ? 'متزامنة بالكامل ✓'
-                          : liveMetricsSummary.syncStatus === 'partial'
-                          ? `تحديثات استثنائية فردية (${liveMetricsSummary.outOfSyncOrderIds.length} طلب)`
-                          : `غير متزامنة (${liveMetricsSummary.outOfSyncOrderIds.length} طلب)`}
-                      </span>
+            {/* Unified Scrollable Area: Master Control Card + Customers List (Unfrozen) */}
+            <div className="flex-1 overflow-y-auto min-h-0 p-4 sm:p-6 space-y-4 text-right">
+              {/* Master Consolidated Control, Schedule, Notification Status & Audit Log Card */}
+              <div className="p-4 sm:p-5 rounded-3xl bg-white border-2 border-[#1A3668]/20 shadow-sm space-y-4 text-right">
+                <div className={`flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${!isMasterPanelCollapsed ? 'pb-3 border-b border-slate-200' : ''}`}>
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-10 h-10 rounded-2xl bg-[#1A3668] text-[#C5A059] flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-5 h-5" />
                     </div>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      البوليصة الرئيسية: <strong className="font-mono text-[#1A3668]">{liveMetricsSummary.masterTrackingNumber}</strong> • كل عميل معزول برقم طلبه المستقل وتصله إشعاراته الخاصة فقط
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => loadConsolidatedMetrics(shipment.id)}
-                    disabled={isLoadingMetrics}
-                    className="px-2.5 py-1.5 rounded-xl bg-[#F3F4F6] hover:bg-slate-200 text-[#1A3668] text-[11px] font-bold border border-slate-300 flex items-center gap-1 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 text-[#C5A059] ${isLoadingMetrics ? 'animate-spin' : ''}`} />
-                    <span>تحديث المؤشرات</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowAuditLogs((v) => !v)}
-                    className="px-2.5 py-1.5 rounded-xl bg-[#F3F4F6] hover:bg-slate-200 text-[#1A3668] text-[11px] font-bold border border-slate-300 flex items-center gap-1 cursor-pointer"
-                  >
-                    <History className="w-3.5 h-3.5 text-[#C5A059]" />
-                    <span>سجل التدقيق ({auditLogs.length})</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Metrics Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[11px]">
-                <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
-                  <span className="text-slate-500 block">العملاء / الطلبات</span>
-                  <strong className="text-[#1A3668] font-black text-xs mt-0.5 block">
-                    {liveMetricsSummary.customersCount} عملاء • {liveMetricsSummary.ordersCount} طلبات
-                  </strong>
-                </div>
-
-                <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
-                  <span className="text-slate-500 block">المرحلة الرئيسية</span>
-                  <strong className="text-[#1A3668] font-black text-xs mt-0.5 block truncate" title={liveMetricsSummary.currentStage}>
-                    #{liveMetricsSummary.currentStageNumber} {liveMetricsSummary.currentStage}
-                  </strong>
-                </div>
-
-                <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
-                  <span className="text-slate-500 block">تاريخ بدء المرحلة</span>
-                  <strong className="text-[#1A3668] font-bold text-[11px] mt-0.5 block">
-                    {liveMetricsSummary.stageStartedAt ? formatArabicDateShort(liveMetricsSummary.stageStartedAt) : '—'}
-                  </strong>
-                </div>
-
-                <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
-                  <span className="text-slate-500 block">مدة المرحلة / العد التنازلي</span>
-                  <strong className={`font-black text-[11px] mt-0.5 block ${liveMetricsSummary.isOverdue ? 'text-rose-700' : 'text-[#1A3668]'}`}>
-                    {liveMetricsSummary.stageDurationDays} يوم • {formatCountdownArabic(liveMetricsSummary.remainingTimeMs, liveMetricsSummary.isOverdue)}
-                  </strong>
-                </div>
-
-                <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200 col-span-2">
-                  <div className="flex items-center justify-between gap-2">
                     <div>
-                      <span className="text-slate-500 block">حالة تسليم الإشعارات المستقلة</span>
-                      <div className="flex items-center gap-2 mt-0.5 font-black text-[11px]">
-                        <span className="text-emerald-700">تم: {liveMetricsSummary.notificationsSummary.sent}</span>
-                        <span className="text-rose-700">فشل: {liveMetricsSummary.notificationsSummary.failed}</span>
-                        <span className="text-slate-600">الإجمالي: {liveMetricsSummary.notificationsSummary.total}</span>
-                      </div>
-                    </div>
-                    {liveMetricsSummary.notificationsSummary.failed > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleRetryFailedNotifs}
-                        disabled={isRetryingNotifs}
-                        className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${isRetryingNotifs ? 'animate-spin' : ''}`} />
-                        <span>إعادة إرسال الفاشلة</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Mode 1 — Full Consolidated Shipment Update Control (requires confirmation) */}
-              <div className="p-3 rounded-2xl bg-[#1A3668]/5 border border-[#C5A059]/40 space-y-2.5">
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2 flex-1">
-                    <span className="text-xs font-black text-[#1A3668] shrink-0">
-                      الخيار الأول — تحديث الشحنة بالكامل (جميع الطلبات):
-                    </span>
-                    <select
-                      value={masterTargetStage}
-                      onChange={(e) => setMasterTargetStage(Number(e.target.value))}
-                      className="h-9 px-3 rounded-xl bg-white border border-[#C5A059] text-xs font-bold text-[#1A3668] outline-none"
-                    >
-                      {DEFAULT_STAGE_CONFIG.map((s) => (
-                        <option key={`master-opt-${s.stageNumber}`} value={s.stageNumber}>
-                          المرحلة #{s.stageNumber}: {s.stageName}
-                        </option>
-                      ))}
-                    </select>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#1A3668] cursor-pointer px-2">
-                      <input
-                        type="checkbox"
-                        checked={masterSilent}
-                        onChange={(e) => setMasterSilent(e.target.checked)}
-                        className="w-3.5 h-3.5 accent-[#1A3668]"
-                      />
-                      <span>تحديث صامت بدون إشعارات</span>
-                    </label>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowMasterConfirmModal(true)}
-                    disabled={isMasterUpdating}
-                    className="h-9 px-4 rounded-xl bg-[#1A3668] hover:bg-[#132649] text-white text-xs font-black border border-[#C5A059] flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs"
-                  >
-                    <Zap className="w-3.5 h-3.5 text-[#C5A059]" />
-                    <span>
-                      {isMasterUpdating
-                        ? 'جاري التوحيد والتحديث...'
-                        : 'تحديث الشحنة بالكامل (توحيد جميع الطلبات)'}
-                    </span>
-                  </button>
-                </div>
-
-                <input
-                  type="text"
-                  value={masterCustomNote}
-                  onChange={(e) => setMasterCustomNote(e.target.value)}
-                  placeholder="ملاحظة اختيارية للتحديث الكامل للشحنة (تُسجَّل في السجل الإداري والتنفيذ الجماعي)..."
-                  className="w-full h-9 px-3 rounded-xl bg-white border border-slate-300 text-xs font-medium text-[#1A3668] placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#C5A059]"
-                />
-              </div>
-
-              {/* Collapsible Audit Log */}
-              {showAuditLogs && (
-                <div className="p-3 rounded-2xl bg-[#F3F4F6] border border-slate-200 space-y-2 max-h-44 overflow-y-auto">
-                  <div className="text-[11px] font-black text-[#1A3668] flex items-center gap-1.5">
-                    <History className="w-3.5 h-3.5 text-[#C5A059]" />
-                    <span>سجل التدقيق الإداري للشحنة المجمعة</span>
-                  </div>
-                  {auditLogs.length === 0 ? (
-                    <p className="text-[11px] text-slate-500">لا توجد سجلات تدقيق مسجلة بعد.</p>
-                  ) : (
-                    auditLogs.slice(0, 10).map((log) => (
-                      <div key={log.id} className="p-2 rounded-xl bg-white border border-slate-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                        <div>
-                          <span className="font-black text-[#1A3668]">{log.details}</span>
-                          <span className="text-[10px] text-slate-500 block">بواسطة: {log.performedBy}</span>
-                        </div>
-                        <span className="text-[10px] text-slate-500 font-mono shrink-0">
-                          {formatArabicDate(log.timestamp)}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-xs sm:text-sm font-black text-[#1A3668]">
+                          التحكم المركزي والمزامنة الموحدة للشحنة المجمعة
+                        </h4>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
+                            liveMetricsSummary.syncStatus === 'synced'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                              : 'bg-amber-50 text-amber-800 border-amber-300'
+                          }`}
+                        >
+                          {liveMetricsSummary.syncStatus === 'synced'
+                            ? 'متزامنة بالكامل ✓'
+                            : liveMetricsSummary.syncStatus === 'partial'
+                            ? `تحديثات استثنائية فردية (${liveMetricsSummary.outOfSyncOrderIds.length} طلب)`
+                            : `غير متزامنة (${liveMetricsSummary.outOfSyncOrderIds.length} طلب)`}
                         </span>
                       </div>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        البوليصة الرئيسية: <strong className="font-mono text-[#1A3668]">{liveMetricsSummary.masterTrackingNumber}</strong> • كل عميل معزول برقم طلبه المستقل وقابل للتحرير المباشر
+                      </p>
+                    </div>
+                  </div>
 
-            {/* Customers Cards List */}
-            <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-3.5 text-right">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => loadConsolidatedMetrics(shipment.id)}
+                      disabled={isLoadingMetrics}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#F3F4F6] hover:bg-slate-200 text-[#1A3668] text-[11px] font-bold border border-slate-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 text-[#C5A059] ${isLoadingMetrics ? 'animate-spin' : ''}`} />
+                      <span>تحديث المؤشرات</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isMasterPanelCollapsed) setIsMasterPanelCollapsed(false);
+                        setShowAuditLogs((v) => !v);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#F3F4F6] hover:bg-slate-200 text-[#1A3668] text-[11px] font-bold border border-slate-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <History className="w-3.5 h-3.5 text-[#C5A059]" />
+                      <span>سجل التدقيق ({auditLogs.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsMasterPanelCollapsed((v) => !v)}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#1A3668]/5 hover:bg-[#1A3668]/10 text-[#1A3668] text-[11px] font-bold border border-[#1A3668]/20 flex items-center gap-1 cursor-pointer"
+                      title={isMasterPanelCollapsed ? 'توسيع المؤشرات وأدوات التحديث الموحد' : 'طي المؤشرات للتركيز على تحرير العملاء'}
+                    >
+                      <ChevronDown className={`w-3.5 h-3.5 text-[#C5A059] transition-transform ${isMasterPanelCollapsed ? '' : 'rotate-180'}`} />
+                      <span>{isMasterPanelCollapsed ? 'توسيع' : 'طي'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {!isMasterPanelCollapsed && (
+                  <>
+                    {/* Metrics Grid */}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[11px]">
+                      <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
+                        <span className="text-slate-500 block">العملاء / الطلبات</span>
+                        <strong className="text-[#1A3668] font-black text-xs mt-0.5 block">
+                          {liveMetricsSummary.customersCount} عملاء • {liveMetricsSummary.ordersCount} طلبات
+                        </strong>
+                      </div>
+
+                      <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
+                        <span className="text-slate-500 block">المرحلة الرئيسية</span>
+                        <strong className="text-[#1A3668] font-black text-xs mt-0.5 block truncate" title={liveMetricsSummary.currentStage}>
+                          #{liveMetricsSummary.currentStageNumber} {liveMetricsSummary.currentStage}
+                        </strong>
+                      </div>
+
+                      <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
+                        <span className="text-slate-500 block">تاريخ بدء المرحلة</span>
+                        <strong className="text-[#1A3668] font-bold text-[11px] mt-0.5 block">
+                          {liveMetricsSummary.stageStartedAt ? formatArabicDateShort(liveMetricsSummary.stageStartedAt) : '—'}
+                        </strong>
+                      </div>
+
+                      <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200">
+                        <span className="text-slate-500 block">مدة المرحلة / العد التنازلي</span>
+                        <strong className={`font-black text-[11px] mt-0.5 block ${liveMetricsSummary.isOverdue ? 'text-rose-700' : 'text-[#1A3668]'}`}>
+                          {liveMetricsSummary.stageDurationDays} يوم • {formatCountdownArabic(liveMetricsSummary.remainingTimeMs, liveMetricsSummary.isOverdue)}
+                        </strong>
+                      </div>
+
+                      <div className="p-2.5 rounded-2xl bg-[#F3F4F6] border border-slate-200 col-span-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-slate-500 block">حالة تسليم الإشعارات المستقلة</span>
+                            <div className="flex items-center gap-2 mt-0.5 font-black text-[11px]">
+                              <span className="text-emerald-700">تم: {liveMetricsSummary.notificationsSummary.sent}</span>
+                              <span className="text-rose-700">فشل: {liveMetricsSummary.notificationsSummary.failed}</span>
+                              <span className="text-slate-600">الإجمالي: {liveMetricsSummary.notificationsSummary.total}</span>
+                            </div>
+                          </div>
+                          {liveMetricsSummary.notificationsSummary.failed > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleRetryFailedNotifs}
+                              disabled={isRetryingNotifs}
+                              className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${isRetryingNotifs ? 'animate-spin' : ''}`} />
+                              <span>إعادة إرسال الفاشلة</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Mode 1 — Full Consolidated Shipment Update Control (requires confirmation) */}
+                    <div className="p-3 rounded-2xl bg-[#1A3668]/5 border border-[#C5A059]/40 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 flex-1">
+                          <span className="text-xs font-black text-[#1A3668] shrink-0">
+                            الخيار الأول — تحديث الشحنة بالكامل (جميع الطلبات):
+                          </span>
+                          <select
+                            value={masterTargetStage}
+                            onChange={(e) => setMasterTargetStage(Number(e.target.value))}
+                            className="h-9 px-3 rounded-xl bg-white border border-[#C5A059] text-xs font-bold text-[#1A3668] outline-none"
+                          >
+                            {DEFAULT_STAGE_CONFIG.map((s) => (
+                              <option key={`master-opt-${s.stageNumber}`} value={s.stageNumber}>
+                                المرحلة #{s.stageNumber}: {s.stageName}
+                              </option>
+                            ))}
+                          </select>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#1A3668] cursor-pointer px-2">
+                            <input
+                              type="checkbox"
+                              checked={masterSilent}
+                              onChange={(e) => setMasterSilent(e.target.checked)}
+                              className="w-3.5 h-3.5 accent-[#1A3668]"
+                            />
+                            <span>تحديث صامت بدون إشعارات</span>
+                          </label>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowMasterConfirmModal(true)}
+                          disabled={isMasterUpdating}
+                          className="h-9 px-4 rounded-xl bg-[#1A3668] hover:bg-[#132649] text-white text-xs font-black border border-[#C5A059] flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs"
+                        >
+                          <Zap className="w-3.5 h-3.5 text-[#C5A059]" />
+                          <span>
+                            {isMasterUpdating
+                              ? 'جاري التوحيد والتحديث...'
+                              : 'تحديث الشحنة بالكامل (توحيد جميع الطلبات)'}
+                          </span>
+                        </button>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={masterCustomNote}
+                        onChange={(e) => setMasterCustomNote(e.target.value)}
+                        placeholder="ملاحظة اختيارية للتحديث الكامل للشحنة (تُسجَّل في السجل الإداري والتنفيذ الجماعي)..."
+                        className="w-full h-9 px-3 rounded-xl bg-white border border-slate-300 text-xs font-medium text-[#1A3668] placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#C5A059]"
+                      />
+                    </div>
+
+                    {/* Collapsible Audit Log */}
+                    {showAuditLogs && (
+                      <div className="p-3 rounded-2xl bg-[#F3F4F6] border border-slate-200 space-y-2 max-h-44 overflow-y-auto">
+                        <div className="text-[11px] font-black text-[#1A3668] flex items-center gap-1.5">
+                          <History className="w-3.5 h-3.5 text-[#C5A059]" />
+                          <span>سجل التدقيق الإداري للشحنة المجمعة</span>
+                        </div>
+                        {auditLogs.length === 0 ? (
+                          <p className="text-[11px] text-slate-500">لا توجد سجلات تدقيق مسجلة بعد.</p>
+                        ) : (
+                          auditLogs.slice(0, 10).map((log) => (
+                            <div key={log.id} className="p-2 rounded-xl bg-white border border-slate-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                              <div>
+                                <span className="font-black text-[#1A3668]">{log.details}</span>
+                                <span className="text-[10px] text-slate-500 block">بواسطة: {log.performedBy}</span>
+                              </div>
+                              <span className="text-[10px] text-slate-500 font-mono shrink-0">
+                                {formatArabicDate(log.timestamp)}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Customers Cards List */}
+              <div className="space-y-3.5 text-right">
             {filteredCustomers.length === 0 ? (
               <div className="p-8 text-center bg-white rounded-2xl border border-slate-300 text-slate-400">
                 لا توجد نتائج مطابقة لبحثك في هذه الشحنة.
@@ -2349,12 +2443,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                 commissionAmount: shipment.commissionAmount,
                                 shippingCostAmount: shipment.shippingCostAmount,
                                 notes: shipment.notes,
-                                currentStageNumber: shipment.currentStageNumber,
-                                currentStage: shipment.currentStage,
-                                status: shipment.status,
-                                isDelivered: shipment.status === 'completed',
-                                deliveryDate: shipment.deliveryDate || shipment.deliveredAt,
-                                stages: shipment.stages,
+                                currentStageNumber: cust.currentStageNumber,
+                                currentStage: cust.currentStage,
+                                status: cust.status,
+                                isDelivered: cust.isDelivered,
+                                deliveryDate: cust.deliveryDate,
+                                stages: cust.stages,
+                                isStageCustomized: cust.isExceptionalOverride,
+                                excludeFromAutoSync: cust.isExceptionalOverride,
                               });
                             } else {
                               const found = shipment.additionalCustomers?.find((c) => c.id === cust.id);
@@ -2379,15 +2475,40 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                           <span>تحديث هذا الطلب</span>
                         </button>
 
-                        {/* Quick Inline Stage Updater Button (enabled for BOTH Primary & Additional customers) */}
+                        {/* Quick Inline Free Editor & Stage Updater Button (enabled for BOTH Primary & Additional customers) */}
                         <button
-                          onClick={() => setEditingCustomerStageId(isEditingStage ? null : targetId)}
+                          onClick={() => {
+                            if (isEditingStage) {
+                              setEditingCustomerStageId(null);
+                              setInlineDraft(null);
+                            } else {
+                              setEditingCustomerStageId(targetId);
+                              setInlineDraft({
+                                targetId,
+                                name: cust.name || '',
+                                phone: cust.phone || '',
+                                customerOrderNumber: cust.customerOrderNumber || '',
+                                orderLocation: cust.orderLocation || '',
+                                shipmentSource: cust.shipmentSource || 'SHEIN',
+                                packageDetails: cust.packageDetails || '',
+                                itemsCount: cust.itemsCount !== undefined ? String(cust.itemsCount) : '',
+                                totalAmount: cust.totalAmount !== undefined ? String(cust.totalAmount) : '',
+                                paidAmount: cust.paidAmount !== undefined ? String(cust.paidAmount) : '',
+                                notes: cust.notes || '',
+                                excludeFromAutoSync: Boolean(
+                                  cust.isPrimary
+                                    ? cust.isExceptionalOverride
+                                    : (cust.excludeFromAutoSync || cust.isStageCustomized || cust.isExceptionalOverride)
+                                ),
+                              });
+                            }
+                          }}
                           className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-[#1A3668] hover:bg-[#152c54] text-white transition-colors flex items-center gap-1 cursor-pointer"
-                          title="تبديل سريع لمرحلة طلب هذا العميل بشكل فردي معزول"
+                          title="تحرير سريع مباشر لبيانات ومبالغ ومرحلة هذا العميل داخل القائمة"
                         >
                           <StageIcon className="w-3.5 h-3.5 text-[#C5A059]" />
-                          <span>{cust.isPrimary ? 'تعديل سريع للرئيسي' : 'تعديل سريع'}</span>
-                          <ChevronDown className="w-3 h-3" />
+                          <span>{cust.isPrimary ? 'تحرير سريع للرئيسي' : 'تحرير سريع'}</span>
+                          <ChevronDown className={`w-3 h-3 transition-transform ${isEditingStage ? 'rotate-180' : ''}`} />
                         </button>
 
                         {/* Toggle Delivery Status */}
@@ -2602,24 +2723,218 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                             💡 تحديث طلب العميل الرئيسي بشكل فردي يتم كتحديث استثنائي معزول ولا يغيّر المسار الرئيسي للشحنة أو مواعيد باقي العملاء.
                           </div>
                         )}
+
+                        {/* Direct Inline Free Customer Fields Editor */}
+                        {inlineDraft && inlineDraft.targetId === targetId && (
+                          <div className="pt-3 mt-2 border-t border-slate-300 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-xs font-black text-[#1A3668] flex items-center gap-1.5">
+                                <Edit2 className="w-3.5 h-3.5 text-[#C5A059]" />
+                                <span>تحرير مباشر لبيانات ومبالغ العميل</span>
+                              </span>
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#1A3668] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={inlineDraft.excludeFromAutoSync}
+                                  onChange={(e) =>
+                                    setInlineDraft({ ...inlineDraft, excludeFromAutoSync: e.target.checked })
+                                  }
+                                  className="w-3.5 h-3.5 accent-[#1A3668]"
+                                />
+                                <span>تثبيت المرحلة واستثناؤها من المزامنة التلقائية</span>
+                              </label>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">اسم العميل</label>
+                                <input
+                                  type="text"
+                                  value={inlineDraft.name}
+                                  onChange={(e) => setInlineDraft({ ...inlineDraft, name: e.target.value })}
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">رقم الهاتف</label>
+                                <input
+                                  type="tel"
+                                  dir="ltr"
+                                  value={inlineDraft.phone}
+                                  onChange={(e) =>
+                                    setInlineDraft({
+                                      ...inlineDraft,
+                                      phone: e.target.value
+                                        .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                                        .replace(/[^\d+]/g, ''),
+                                    })
+                                  }
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-mono font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">رقم طلب العميل</label>
+                                <input
+                                  type="text"
+                                  value={inlineDraft.customerOrderNumber}
+                                  onChange={(e) =>
+                                    setInlineDraft({ ...inlineDraft, customerOrderNumber: e.target.value })
+                                  }
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-[#C5A059] text-xs font-mono font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">موقع التسليم</label>
+                                <input
+                                  type="text"
+                                  value={inlineDraft.orderLocation}
+                                  onChange={(e) => setInlineDraft({ ...inlineDraft, orderLocation: e.target.value })}
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">المتجر / المصدر</label>
+                                <input
+                                  type="text"
+                                  value={inlineDraft.shipmentSource}
+                                  onChange={(e) => setInlineDraft({ ...inlineDraft, shipmentSource: e.target.value })}
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">إجمالي المبلغ</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={inlineDraft.totalAmount}
+                                  onChange={(e) => setInlineDraft({ ...inlineDraft, totalAmount: e.target.value })}
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">المدفوع</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={inlineDraft.paidAmount}
+                                  onChange={(e) => setInlineDraft({ ...inlineDraft, paidAmount: e.target.value })}
+                                  className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">محتوى الطرد / القطع</label>
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={inlineDraft.packageDetails}
+                                    onChange={(e) =>
+                                      setInlineDraft({ ...inlineDraft, packageDetails: e.target.value })
+                                    }
+                                    placeholder="التفاصيل"
+                                    className="flex-1 min-w-0 h-8 px-2 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                  />
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    value={inlineDraft.itemsCount}
+                                    onChange={(e) => setInlineDraft({ ...inlineDraft, itemsCount: e.target.value })}
+                                    placeholder="القطع"
+                                    className="w-14 h-8 px-2 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                value={inlineDraft.notes}
+                                onChange={(e) => setInlineDraft({ ...inlineDraft, notes: e.target.value })}
+                                placeholder="ملاحظات العميل..."
+                                className="flex-1 h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-[#1A3668] focus:ring-1 focus:ring-[#C5A059] outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const tot = inlineDraft.totalAmount !== '' ? Number(inlineDraft.totalAmount) : undefined;
+                                  const paid = inlineDraft.paidAmount !== '' ? Number(inlineDraft.paidAmount) : undefined;
+                                  const rem = tot !== undefined ? Math.max(0, tot - (paid || 0)) : undefined;
+                                  const items = inlineDraft.itemsCount !== '' ? Number(inlineDraft.itemsCount) : undefined;
+                                  const baseCust = cust.isPrimary
+                                    ? {
+                                        id: 'primary',
+                                        name: shipment.customerName,
+                                        phone: shipment.phone,
+                                        orderDate: shipment.orderDate,
+                                        commissionAmount: shipment.commissionAmount,
+                                        shippingCostAmount: shipment.shippingCostAmount,
+                                        currentStageNumber: cust.currentStageNumber,
+                                        currentStage: cust.currentStage,
+                                        status: cust.status,
+                                        isDelivered: cust.isDelivered,
+                                        deliveryDate: cust.deliveryDate,
+                                        stages: cust.stages,
+                                      }
+                                    : shipment.additionalCustomers?.find((c) => c.id === cust.id) || {
+                                        id: cust.id,
+                                        name: cust.name,
+                                        phone: cust.phone,
+                                        currentStageNumber: cust.currentStageNumber,
+                                        currentStage: cust.currentStage,
+                                        status: cust.status,
+                                        isDelivered: cust.isDelivered,
+                                        stages: cust.stages,
+                                      };
+
+                                  await handleSaveEditedCustomer({
+                                    ...baseCust,
+                                    name: inlineDraft.name.trim() || baseCust.name,
+                                    phone: inlineDraft.phone.trim() || baseCust.phone,
+                                    customerOrderNumber: inlineDraft.customerOrderNumber.trim() || undefined,
+                                    orderLocation: inlineDraft.orderLocation.trim() || undefined,
+                                    deliveryAddress: inlineDraft.orderLocation.trim() || undefined,
+                                    shipmentSource: inlineDraft.shipmentSource.trim() || 'SHEIN',
+                                    orderWebsite: inlineDraft.shipmentSource.trim() || 'SHEIN',
+                                    packageDetails: inlineDraft.packageDetails.trim() || undefined,
+                                    itemsCount: items,
+                                    totalAmount: tot,
+                                    originalOrderPrice: tot,
+                                    paidAmount: paid,
+                                    remainingAmount: rem,
+                                    notes: inlineDraft.notes.trim() || undefined,
+                                    excludeFromAutoSync: inlineDraft.excludeFromAutoSync,
+                                    isStageCustomized: inlineDraft.excludeFromAutoSync,
+                                  });
+                                  setEditingCustomerStageId(null);
+                                  setInlineDraft(null);
+                                }}
+                                className="h-8 px-4 rounded-lg bg-[#1A3668] hover:bg-[#132649] text-white text-xs font-black border border-[#C5A059] flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
+                              >
+                                <Save className="w-3.5 h-3.5 text-[#C5A059]" />
+                                <span>حفظ التعديلات الفورية ✓</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </motion.div>
                     )}
                   </div>
                 );
               })
             )}
+              </div>
             </div>
           </div>
         )}
 
           {/* Footer */}
-          <div className="p-4 bg-white border-t border-slate-200 flex items-center justify-between text-xs">
+          <div className="p-3 sm:p-4 bg-white border-t border-slate-200 flex items-center justify-between text-xs shrink-0">
             <span className="text-[#1A3668]/70">
-              💡 يمكنك تحديث الشحنة كاملة لجميع عملائها معاً، أو تخصيص وتحديث مرحلة كل عميل على حدة بشكل مستقل.
+              💡 يمكنك تحديث الشحنة كاملة لجميع عملائها معاً، أو تحرير بيانات ومرحلة كل عميل بحرية كاملة داخل القائمة.
             </span>
             <button
               onClick={onClose}
-              className="px-4 py-2 rounded-xl bg-[#1A3668] text-white font-bold hover:bg-[#132649] transition-colors cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-[#1A3668] text-white font-bold hover:bg-[#132649] transition-colors cursor-pointer shrink-0"
             >
               إغلاق
             </button>

@@ -169,8 +169,7 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
       finalStatus = 'paused';
     }
 
-    const stageChanged = currentStageNumber !== (customer.currentStageNumber || 1);
-    const shouldLockStage = excludeFromAutoSync || stageChanged || isDelayed || isPaused || effectiveDelivered;
+    const shouldLockStage = excludeFromAutoSync || isDelayed || isPaused || effectiveDelivered;
     const excludeReasonText = effectiveDelivered
       ? 'تم التسليم يدوياً'
       : isDelayed
@@ -632,25 +631,29 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
               </div>
             </div>
 
-            {customer.id !== 'primary' && (
-              <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-[#F3F4F6] border border-slate-300 cursor-pointer hover:border-[#C5A059]">
-                <div className="text-right">
-                  <div className="text-xs font-black text-[#1A3668] flex items-center gap-1.5">
-                    <Lock className="w-3.5 h-3.5 text-[#C5A059]" />
-                    <span>تثبيت مرحلة العميل واستثناؤه ذكياً من التحديث الجماعي والتلقائي</span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 mt-0.5">
-                    يمنع التقدم التلقائي أو التحديث الجماعي من تغيير مرحلة هذا العميل أو طمس بياناته إلا إذا قمت بتحديده يدوياً
-                  </p>
+            <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-[#F3F4F6] border border-slate-300 cursor-pointer hover:border-[#C5A059]">
+              <div className="text-right">
+                <div className="text-xs font-black text-[#1A3668] flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#C5A059]" />
+                  <span>
+                    {customer.id === 'primary'
+                      ? 'تثبيت مرحلة الطلب الرئيسي كاستثناء فردي معزول'
+                      : 'تثبيت مرحلة العميل واستثناؤه ذكياً من التحديث الجماعي والتلقائي'}
+                  </span>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={excludeFromAutoSync}
-                  onChange={(e) => setExcludeFromAutoSync(e.target.checked)}
-                  className="w-4 h-4 accent-[#1A3668] rounded cursor-pointer shrink-0"
-                />
-              </label>
-            )}
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  {customer.id === 'primary'
+                    ? 'إلغاء التحديد يحرر الطلب الرئيسي ليتزامن تلقائياً مع مسار الشحنة المجمعة'
+                    : 'يمنع التقدم التلقائي أو التحديث الجماعي من تغيير مرحلة هذا العميل أو طمس بياناته إلا إذا قمت بتحديده يدوياً'}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={excludeFromAutoSync}
+                onChange={(e) => setExcludeFromAutoSync(e.target.checked)}
+                className="w-4 h-4 accent-[#1A3668] rounded cursor-pointer shrink-0"
+              />
+            </label>
           </div>
 
           {/* 6. Notes */}
