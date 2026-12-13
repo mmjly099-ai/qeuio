@@ -572,12 +572,19 @@ export function ensureConsolidatedOrders(
 
 export function computeConsolidatedSyncStatus(
   masterStageNumber: number,
-  orders: ShipmentOrder[]
+  orders: ShipmentOrder[],
+  masterStatus?: ShipmentStatus
 ): 'synced' | 'partial' | 'out_of_sync' {
   if (!orders || orders.length === 0) return 'synced';
   const masterStage = Math.max(1, Math.min(8, Number(masterStageNumber || 1)));
   const divergent = orders.filter(
-    (ord) => ord.currentStageNumber !== masterStage || Boolean(ord.isExceptionalOverride)
+    (ord) =>
+      ord.currentStageNumber !== masterStage ||
+      Boolean(ord.differsFromMasterStage) ||
+      Boolean(ord.isExceptionalOverride) ||
+      (masterStatus
+        ? ord.status !== masterStatus
+        : ord.status === 'delayed' || ord.status === 'paused')
   );
   if (divergent.length === 0) return 'synced';
   if (divergent.length < orders.length) return 'partial';
@@ -1925,46 +1932,56 @@ export function updateIndividualOrderStage(
     updatedAt: now,
   };
 
+  const masterStatusEff: ShipmentStatus =
+    shipment.status === 'completed' ? 'completed' : shipment.status || 'current';
+  const statusDiffersFromMaster = effectiveStatus !== masterStatusEff;
+  const shouldKeepOverride =
+    differsFromMaster || statusDiffersFromMaster || isDelayed || isPaused || Boolean(cleanNote);
+
   if (matchedOrder.isPrimary) {
-    // Primary order override stored independently so Master Shipment fields, stages & timers NEVER change!
-    const nextPrimaryStages = buildCustomerStagesFromStageNumber(
-      baseMasterStages,
-      stageNum,
-      effectiveStatus,
-      matchedOrder.stages,
-      now,
-      shipment.origin || 'Shenzhen, China',
-      matchedOrder.orderLocation || shipment.destination || 'صنعاء، اليمن',
-      isFinalCompleted,
-      options.settings
-    );
-    const activeStageObj =
-      nextPrimaryStages.find((st) => st.stageNumber === stageNum) ||
-      nextPrimaryStages[stageNum - 1];
+    if (!shouldKeepOverride) {
+      delete updatedShipment.primaryOrderOverride;
+    } else {
+      // Primary order override stored independently so Master Shipment fields, stages & timers NEVER change!
+      const nextPrimaryStages = buildCustomerStagesFromStageNumber(
+        baseMasterStages,
+        stageNum,
+        effectiveStatus,
+        matchedOrder.stages,
+        now,
+        shipment.origin || 'Shenzhen, China',
+        matchedOrder.orderLocation || shipment.destination || 'صنعاء، اليمن',
+        isFinalCompleted,
+        options.settings
+      );
+      const activeStageObj =
+        nextPrimaryStages.find((st) => st.stageNumber === stageNum) ||
+        nextPrimaryStages[stageNum - 1];
 
-    const overrideRecord: ShipmentOrder = {
-      ...matchedOrder,
-      currentStageNumber: stageNum,
-      currentStage: stageName,
-      status: effectiveStatus,
-      stages: nextPrimaryStages,
-      stageStartedAt: activeStageObj?.startedAt || now,
-      stageEstimatedAt: activeStageObj?.estimatedAt || null,
-      stageCompletedAt: activeStageObj?.completedAt || null,
-      stageDurationDays: activeStageObj?.durationDays || matchedOrder.stageDurationDays || 1,
-      isDelivered: isFinalCompleted,
-      deliveryDate: isFinalCompleted ? matchedOrder.deliveryDate || now : undefined,
-      isExceptionalOverride: true,
-      exceptionalOverrideAt: now,
-      exceptionalOverrideBy: adminName,
-      exceptionalNote: cleanNote,
-      differsFromMasterStage: differsFromMaster,
-      excludeFromAutoSync: true,
-      excludeReason: excludeReasonText,
-      updatedAt: now,
-    };
+      const overrideRecord: ShipmentOrder = {
+        ...matchedOrder,
+        currentStageNumber: stageNum,
+        currentStage: stageName,
+        status: effectiveStatus,
+        stages: nextPrimaryStages,
+        stageStartedAt: activeStageObj?.startedAt || now,
+        stageEstimatedAt: activeStageObj?.estimatedAt || null,
+        stageCompletedAt: activeStageObj?.completedAt || null,
+        stageDurationDays: activeStageObj?.durationDays || matchedOrder.stageDurationDays || 1,
+        isDelivered: isFinalCompleted,
+        deliveryDate: isFinalCompleted ? matchedOrder.deliveryDate || now : undefined,
+        isExceptionalOverride: true,
+        exceptionalOverrideAt: now,
+        exceptionalOverrideBy: adminName,
+        exceptionalNote: cleanNote,
+        differsFromMasterStage: differsFromMaster,
+        excludeFromAutoSync: true,
+        excludeReason: excludeReasonText,
+        updatedAt: now,
+      };
 
-    updatedShipment.primaryOrderOverride = overrideRecord;
+      updatedShipment.primaryOrderOverride = overrideRecord;
+    }
   } else {
     // Update ONLY the 1 targeted additional customer; every sibling keeps identical stages & timestamps.
     const currentSubs = shipment.additionalCustomers || [];
@@ -1996,12 +2013,12 @@ export function updateIndividualOrderStage(
         status: effectiveStatus,
         isDelivered: isFinalCompleted,
         stages: nextStages,
-        isStageCustomized: true,
-        excludeFromAutoSync: true,
-        excludeReason: excludeReasonText,
-        isExceptionalOverride: true,
-        exceptionalOverrideAt: now,
-        exceptionalOverrideBy: adminName,
+        isStageCustomized: shouldKeepOverride,
+        excludeFromAutoSync: shouldKeepOverride,
+        excludeReason: shouldKeepOverride ? excludeReasonText : undefined,
+        isExceptionalOverride: shouldKeepOverride,
+        exceptionalOverrideAt: shouldKeepOverride ? now : undefined,
+        exceptionalOverrideBy: shouldKeepOverride ? adminName : undefined,
         exceptionalNote: cleanNote,
         differsFromMasterStage: differsFromMaster,
         updatedAt: now,
@@ -2018,7 +2035,8 @@ export function updateIndividualOrderStage(
   updatedShipment.orders = ensureConsolidatedOrders(updatedShipment, options.settings);
   updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
     masterStageNum,
-    updatedShipment.orders
+    updatedShipment.orders,
+    shipment.status
   );
 
   const updatedOrder =
@@ -2188,6 +2206,12 @@ export function updateConsolidatedSelectionStage(
     ? 'paused'
     : 'current';
 
+  const adminName = options.adminName || 'مدير النظام';
+  const cleanCustomNotes = options.customNotes?.trim() || undefined;
+  const masterStageEff = Math.max(1, Math.min(8, Number(shipment.currentStageNumber || 1)));
+  const masterStatusEff: ShipmentStatus =
+    shipment.status === 'completed' ? 'completed' : shipment.status || 'current';
+
   const updatedSubs: ShipmentCustomer[] = currentSubs.map((ac) => {
     if (!targetIds.has(ac.id)) {
       // Preserve & pin unselected customer when primary master stage changes
@@ -2207,6 +2231,11 @@ export function updateConsolidatedSelectionStage(
       isFinalCompleted
     );
 
+    const subDiffers = stageNum !== masterStageEff;
+    const subOverride = isPrimaryTargeted
+      ? isDelayed || isPaused
+      : subDiffers || effectiveStatus !== masterStatusEff || isDelayed || isPaused;
+
     const updatedSub: ShipmentCustomer = {
       ...ac,
       currentStageNumber: stageNum,
@@ -2214,16 +2243,30 @@ export function updateConsolidatedSelectionStage(
       status: effectiveStatus,
       isDelivered: isFinalCompleted,
       stages: nextStages,
-      notes: options.customNotes !== undefined ? options.customNotes : ac.notes,
-      isStageCustomized: true,
-      excludeFromAutoSync: true,
-      excludeReason: isFinalCompleted
-        ? 'تم التسليم يدوياً'
-        : isDelayed
-        ? 'طرد متأخر'
-        : isPaused
-        ? 'إيقاف مؤقت لطرد العميل'
-        : `تحديث مستقل للمرحلة #${stageNum}`,
+      isStageCustomized: subOverride,
+      excludeFromAutoSync: subOverride,
+      excludeReason: subOverride
+        ? isFinalCompleted
+          ? 'تم التسليم يدوياً'
+          : isDelayed
+          ? 'طرد متأخر'
+          : isPaused
+          ? 'إيقاف مؤقت لطرد العميل'
+          : `تحديث مستقل للمرحلة #${stageNum}`
+        : undefined,
+      isExceptionalOverride: isPrimaryTargeted ? (isDelayed || isPaused) : subOverride,
+      ...(subOverride
+        ? {
+            exceptionalOverrideAt: now,
+            exceptionalOverrideBy: adminName,
+            ...(cleanCustomNotes ? { exceptionalNote: cleanCustomNotes } : {}),
+          }
+        : {
+            exceptionalOverrideAt: undefined,
+            exceptionalOverrideBy: undefined,
+            exceptionalNote: undefined,
+          }),
+      differsFromMasterStage: isPrimaryTargeted ? false : subDiffers,
       updatedAt: now,
     };
     if (isFinalCompleted) {
@@ -2234,8 +2277,13 @@ export function updateConsolidatedSelectionStage(
     return updatedSub;
   });
 
+  const isSilent =
+    options.silent === true ||
+    Boolean(shipment.silentNotifications) ||
+    options.notificationsDisabled === true;
+
   // Case A: Primary customer NOT targeted -> leave all master fields untouched!
-  // Never emit shared public events/notifications when updating only individual sub-customer(s).
+  // Emit strictly per-customer scoped events & notifications ONLY for the targeted sub-customers.
   if (!isPrimaryTargeted) {
     const updatedShipment: Shipment = {
       ...shipment,
@@ -2245,12 +2293,56 @@ export function updateConsolidatedSelectionStage(
     updatedShipment.orders = ensureConsolidatedOrders(updatedShipment);
     updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
       updatedShipment.currentStageNumber,
-      updatedShipment.orders
+      updatedShipment.orders,
+      updatedShipment.status
     );
+
+    const targetedOrders = (updatedShipment.orders || []).filter(
+      (ord) => !ord.isPrimary && targetIds.has(ord.customerId)
+    );
+    const stageNameOut = isFinalCompleted ? 'تم التسليم بنجاح' : stageCfg.stageName;
+    const scopedEvents: ShipmentEvent[] = targetedOrders.map((ord) => ({
+      id: `evt-sub-${nowMs}-${ord.orderId.slice(-6)}-${Math.random().toString(36).substring(2, 5)}`,
+      shipmentId: shipment.id,
+      type: isFinalCompleted ? 'delivery' : isDelayed ? 'delay' : isPaused ? 'paused' : 'stage_change',
+      title: isFinalCompleted
+        ? `تحديث خاص للطلب ${ord.orderNumber}: تم التسليم بنجاح`
+        : `تحديث خاص للطلب ${ord.orderNumber}: ${stageNameOut}`,
+      description: cleanCustomNotes
+        ? `تم تحديث مرحلة طلبك إلى (${stageNameOut}) — ملاحظة التحديث: ${cleanCustomNotes}`
+        : isFinalCompleted
+        ? `تم تأكيد التسليم النهائي لطلبك رقم ${ord.orderNumber} بنجاح.`
+        : `تم تحديث مرحلة طلبك رقم ${ord.orderNumber} إلى (${stageNameOut}) - ${stageCfg.location}`,
+      stage: isFinalCompleted ? 'تم التسليم' : stageNameOut,
+      createdAt: now,
+      createdBy: adminName,
+      targetCustomerId: ord.customerId,
+      targetCustomerPhone: ord.customerPhone,
+      orderId: ord.orderId,
+      stageNumber: stageNum,
+      isExceptionalOverride: true,
+      ...(cleanCustomNotes ? { exceptionalNote: cleanCustomNotes } : {}),
+    }));
+
+    const scopedNotifs =
+      isSilent || isDelayed
+        ? []
+        : buildPerCustomerNotificationSpecs(
+            updatedShipment,
+            targetedOrders,
+            stageNum,
+            stageNameOut,
+            isFinalCompleted,
+            now,
+            cleanCustomNotes
+          );
+
     return {
       updatedShipment,
-      events: [],
-      notifications: [],
+      newEvent: scopedEvents[0],
+      newNotification: scopedNotifs[0],
+      events: scopedEvents,
+      notifications: scopedNotifs,
       hasChanged: true,
     };
   }
@@ -2294,6 +2386,7 @@ export function updateConsolidatedSelectionStage(
     additionalCustomers: updatedSubs,
     updatedAt: now,
   };
+  delete updatedShipment.primaryOrderOverride;
 
   if (isFinalCompleted) {
     updatedShipment.deliveredAt = shipment.deliveredAt || now;
@@ -2303,11 +2396,12 @@ export function updateConsolidatedSelectionStage(
     delete updatedShipment.deliveryDate;
   }
 
-  const adminName = options.adminName || 'مدير النظام';
-  const isSilent =
-    options.silent === true ||
-    Boolean(shipment.silentNotifications) ||
-    options.notificationsDisabled === true;
+  updatedShipment.orders = ensureConsolidatedOrders(updatedShipment);
+  updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+    stageNum,
+    updatedShipment.orders,
+    effectiveStatus
+  );
 
   const newEvent: ShipmentEvent = {
     id: `evt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -2318,8 +2412,8 @@ export function updateConsolidatedSelectionStage(
       : isDelayed
       ? `تحديث حالة المرحلة: ${stageCfg.stageName}`
       : `تحديث المرحلة: ${stageCfg.stageName}`,
-    description: options.customNotes
-      ? options.customNotes
+    description: cleanCustomNotes
+      ? cleanCustomNotes
       : isFinalCompleted
       ? `قام ${adminName} بتأكيد التسليم النهائي للطلب بنجاح.`
       : isDelayed
@@ -2342,29 +2436,25 @@ export function updateConsolidatedSelectionStage(
     };
   }
 
-  const notifKey = `ship-${shipment.id}-stage-${stageNum}-${isFinalCompleted ? 'delivered' : 'manual'}`;
-  const newNotification: ShipmentNotification = {
-    id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-    shipmentId: shipment.id,
-    trackingNumber: shipment.trackingNumber,
-    title: isFinalCompleted ? '🎉 تم تسليم شحنتك بنجاح' : '🔄 تحديث مرحلة شحنتك',
-    message: options.customNotes
-      ? options.customNotes
-      : isFinalCompleted
-      ? 'تم تسليم الشحنة بنجاح إلى العميل. شكراً لتسوقكم مع Darp.'
-      : `شحنتك الآن في مرحلة (${stageCfg.stageName}) - ${stageCfg.location}.`,
-    type: isFinalCompleted ? 'delivery' : 'stage_change',
-    createdAt: now,
-    isRead: false,
-    notificationKey: notifKey,
-  };
+  const targetedOrders = (updatedShipment.orders || []).filter(
+    (ord) => ord.isPrimary || targetIds.has(ord.customerId)
+  );
+  const perCustomerNotifs = buildPerCustomerNotificationSpecs(
+    updatedShipment,
+    targetedOrders,
+    stageNum,
+    stageCfg.stageName,
+    isFinalCompleted,
+    now,
+    cleanCustomNotes
+  );
 
   return {
     updatedShipment,
     newEvent,
-    newNotification,
+    newNotification: perCustomerNotifs[0],
     events: [newEvent],
-    notifications: [newNotification],
+    notifications: perCustomerNotifs,
     hasChanged: true,
   };
 }
@@ -2559,8 +2649,16 @@ export function revertConsolidatedSelectionStage(
     additionalCustomers: updatedSubs,
     updatedAt: now,
   };
+  delete updatedShipment.primaryOrderOverride;
   delete updatedShipment.deliveredAt;
   delete updatedShipment.deliveryDate;
+
+  updatedShipment.orders = ensureConsolidatedOrders(updatedShipment);
+  updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+    primaryNextNum,
+    updatedShipment.orders,
+    primaryNextStatus
+  );
 
   return {
     updatedShipment,

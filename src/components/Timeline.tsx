@@ -100,7 +100,7 @@ export const Timeline: React.FC<TimelineProps> = ({ shipment, matchedCustomer })
           }
 
           return (
-            <div key={stage.stageNumber} className="relative flex items-start gap-4 sm:gap-6 pb-7 last:pb-2">
+            <div key={`stage-${stage.stageNumber}-${index}`} className="relative flex items-start gap-4 sm:gap-6 pb-7 last:pb-2">
               
               {/* Connecting Vertical Line */}
               {!isLast && (

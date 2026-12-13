@@ -335,7 +335,13 @@ export async function fetchPublicPhoneTrackingFromFirestore(
     }
     if (res.status === 200 && res.data && res.data.isPublicLookup === true && Array.isArray(res.data.shipments)) {
       const verified = (res.data.shipments as Shipment[])
-        .filter((s) => s && s.trackingNumber && isPhoneMatching(s.phone || '', phone))
+        .filter(
+          (s) =>
+            s &&
+            s.trackingNumber &&
+            (isPhoneMatching(s.phone || '', phone) ||
+              isPhoneMatching(s.orders?.[0]?.customerPhone || '', phone))
+        )
         .map(stripInternalCustomerFields);
       return { found: verified.length > 0, reachable: true, shipments: verified };
     }

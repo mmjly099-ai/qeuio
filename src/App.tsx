@@ -815,24 +815,41 @@ export const App: React.FC = () => {
     setActiveShipment(shipment);
     setIsRefreshing(true);
 
-    // Auto-match customer if consolidated shipment
+    // Auto-match customer if consolidated shipment (respecting multi-order orderId on same phone)
     const effectivePhone = customerPhone || shipment.phone;
-    if (effectivePhone && !isPhoneMatching(shipment.phone, effectivePhone) && shipment.additionalCustomers && shipment.additionalCustomers.length > 0) {
-      const matched = shipment.additionalCustomers.find(
-        (c) => isPhoneMatching(c.phone, effectivePhone)
-      );
-      setMatchedCustomer(matched || null);
-    } else {
-      setMatchedCustomer(null);
+    const targetOrderId = shipment.orderId || shipment.orders?.[0]?.orderId;
+    let resolvedMatch: ShipmentCustomer | null = null;
+    if (shipment.additionalCustomers && shipment.additionalCustomers.length > 0) {
+      const matchingSubs = effectivePhone
+        ? shipment.additionalCustomers.filter((c) => isPhoneMatching(c.phone, effectivePhone))
+        : [];
+      if (targetOrderId) {
+        resolvedMatch =
+          matchingSubs.find(
+            (c) =>
+              c.orderId === targetOrderId ||
+              c.customerOrderNumber === shipment.customerOrderNumber
+          ) || null;
+      }
+      if (!resolvedMatch && effectivePhone && !isPhoneMatching(shipment.phone, effectivePhone)) {
+        resolvedMatch = matchingSubs[0] || null;
+      }
     }
+    setMatchedCustomer(resolvedMatch);
+
+    const scopedOrderId = resolvedMatch?.orderId || targetOrderId;
+    const scopedCustomerId = resolvedMatch?.id || shipment.customerId;
 
     try {
       const events = await TrackingAPI.getEvents(shipment.id);
-      setActiveEvents(events);
+      const filteredEvents = scopedOrderId
+        ? events.filter((e) => !e.orderId || e.orderId === scopedOrderId)
+        : events;
+      setActiveEvents(filteredEvents);
       const notifs = await TrackingAPI.getNotifications(shipment.id, {
         phone: effectivePhone,
-        orderId: matchedCustomer?.orderId || shipment.orderId,
-        customerId: matchedCustomer?.id || shipment.customerId,
+        orderId: scopedOrderId,
+        customerId: scopedCustomerId,
       });
       if (notifs.length > 0) {
         setNotifications((prev) => {

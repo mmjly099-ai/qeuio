@@ -183,9 +183,9 @@ export const CustomerRecordModal: React.FC<CustomerRecordModalProps> = ({
                 لا توجد شحنات مرتبطة بهذا العميل حالياً.
               </div>
             ) : (
-              shipments.map((s) => (
+              shipments.map((s, sIdx) => (
                 <div
-                  key={s.id}
+                  key={`cust-rec-ship-${s.id || 'ship'}-${sIdx}`}
                   className="p-4 rounded-2xl bg-white border border-slate-300 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xs"
                 >
                   <div className="space-y-1">

@@ -240,13 +240,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
   }, [shipment?.id, shipment?.currentStageNumber]);
 
   const normalizedOrders = useMemo(
-    () =>
-      !shipment
-        ? []
-        : consolidatedMetrics?.orders && consolidatedMetrics.orders.length > 0
-        ? consolidatedMetrics.orders
-        : ensureConsolidatedOrders(shipment),
-    [consolidatedMetrics?.orders, shipment]
+    () => (!shipment ? [] : ensureConsolidatedOrders(shipment)),
+    [shipment]
   );
 
   const liveMetricsSummary = useMemo(() => {
@@ -269,36 +264,32 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     }
     const activeStage = shipment.stages?.find((st) => st.stageNumber === shipment.currentStageNumber);
     const stageStartedAt =
-      consolidatedMetrics?.stageStartedAt ?? shipment.stageStartedAt ?? activeStage?.startedAt ?? shipment.updatedAt ?? shipment.createdAt ?? null;
+      shipment.stageStartedAt ?? activeStage?.startedAt ?? consolidatedMetrics?.stageStartedAt ?? shipment.updatedAt ?? shipment.createdAt ?? null;
     const stageEstimatedAt =
-      consolidatedMetrics?.stageEstimatedAt ?? shipment.stageEstimatedAt ?? activeStage?.estimatedAt ?? null;
+      shipment.stageEstimatedAt ?? activeStage?.estimatedAt ?? consolidatedMetrics?.stageEstimatedAt ?? null;
     const stageDurationDays =
-      consolidatedMetrics?.stageDurationDays ?? shipment.stageDurationDays ?? activeStage?.durationDays ?? 1;
+      shipment.stageDurationDays ?? activeStage?.durationDays ?? consolidatedMetrics?.stageDurationDays ?? 1;
     const remainingTimeMs =
-      consolidatedMetrics?.remainingTimeMs !== undefined
-        ? consolidatedMetrics.remainingTimeMs
-        : stageEstimatedAt
+      stageEstimatedAt
         ? new Date(stageEstimatedAt).getTime() - Date.now()
-        : null;
+        : consolidatedMetrics?.remainingTimeMs ?? null;
     const isOverdue =
-      consolidatedMetrics?.isOverdue ?? (remainingTimeMs !== null ? remainingTimeMs < 0 && shipment.status !== 'completed' : false);
-    const outOfSyncOrderIds =
-      consolidatedMetrics?.outOfSyncOrderIds ??
-      normalizedOrders
-        .filter(
-          (o) =>
-            o.currentStageNumber !== shipment.currentStageNumber ||
-            Boolean(o.isExceptionalOverride) ||
-            (stageStartedAt && o.stageStartedAt && o.stageStartedAt !== stageStartedAt)
-        )
-        .map((o) => o.orderId);
+      remainingTimeMs !== null ? remainingTimeMs < 0 && shipment.status !== 'completed' : Boolean(consolidatedMetrics?.isOverdue);
+    const outOfSyncOrderIds = normalizedOrders
+      .filter(
+        (o) =>
+          o.currentStageNumber !== shipment.currentStageNumber ||
+          o.status !== shipment.status ||
+          Boolean(o.isExceptionalOverride) ||
+          Boolean(o.differsFromMasterStage)
+      )
+      .map((o) => o.orderId);
     const syncStatus: 'synced' | 'partial' | 'out_of_sync' =
-      consolidatedMetrics?.syncStatus ??
-      (outOfSyncOrderIds.length === 0
+      outOfSyncOrderIds.length === 0
         ? 'synced'
         : outOfSyncOrderIds.length < normalizedOrders.length
         ? 'partial'
-        : 'out_of_sync');
+        : 'out_of_sync';
 
     return {
       masterTrackingNumber: consolidatedMetrics?.masterTrackingNumber || shipment.trackingNumber,
@@ -407,7 +398,11 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     setFormValidationNotice(null);
     try {
       const adminName = currentUser?.name || 'مدير النظام';
-      const isCompleted = indTargetStage === 8 && indTargetStatus !== 'delayed' && indTargetStatus !== 'paused';
+      const isCompleted =
+        indTargetStage === 8 &&
+        indTargetStatus !== 'delayed' &&
+        indTargetStatus !== 'paused' &&
+        indTargetStatus !== 'current';
       const effectiveStatus: ShipmentStatus = isCompleted
         ? 'completed'
         : indTargetStatus === 'completed'
@@ -781,6 +776,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
   const handleSaveEditedCustomer = async (updatedCust: ShipmentCustomer) => {
     const now = new Date().toISOString();
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
 
     // 1. If editing the primary customer of the shipment
     if (updatedCust.id === 'primary' || updatedCust.id === shipment.customerId) {
@@ -803,9 +800,11 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       const nextStageName = isDelivered ? 'تم التسليم بنجاح' : (updatedCust.currentStage || stageConf.stageName);
 
       const shouldKeepPrimaryOverride = Boolean(
-        updatedCust.excludeFromAutoSync &&
-          (shipment.additionalCustomers?.length || 0) > 0 &&
-          targetStageNum !== shipment.currentStageNumber
+        updatedCust.isExceptionalOverride ||
+          shipment.primaryOrderOverride?.isExceptionalOverride ||
+          (updatedCust.excludeFromAutoSync &&
+            (shipment.additionalCustomers?.length || 0) > 0 &&
+            (targetStageNum !== shipment.currentStageNumber || nextStatus !== shipment.status))
       );
 
       const primaryUpdates: Partial<Shipment> = {
@@ -865,8 +864,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
               isExceptionalOverride: true,
               exceptionalOverrideAt: now,
               exceptionalOverrideBy: currentUser?.name || 'مدير النظام',
-              exceptionalNote: updatedCust.notes,
-              differsFromMasterStage: targetStageNum !== shipment.currentStageNumber,
+              exceptionalNote: updatedCust.exceptionalNote ?? shipment.primaryOrderOverride?.exceptionalNote,
+              differsFromMasterStage: targetStageNum !== shipment.currentStageNumber || nextStatus !== shipment.status,
               excludeFromAutoSync: true,
               createdAt: shipment.primaryOrderOverride?.createdAt || shipment.createdAt || now,
               updatedAt: now,
@@ -894,11 +893,9 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       }
 
       onShipmentUpdated(updatedShipment);
-      setEditingCustomer(null);
-      setSuccessToast(`✓ تم حفظ كافة بيانات ومراحل العميل الرئيسي (${updatedCust.name}) بنجاح`);
-      setTimeout(() => setSuccessToast(null), 3500);
 
       try {
+        setIsSaving(true);
         const cleanId = updatedCust.phone.replace(/\D/g, '').slice(-6) || String(Date.now()).slice(-6);
         const [savedShip] = await Promise.all([
           TrackingAPI.updateShipment(shipment.id, primaryUpdates),
@@ -919,10 +916,25 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           }).catch(() => null),
         ]);
         if (savedShip && savedShip.id) {
+          if (
+            (savedShip.cloudSyncState === 'conflict' || savedShip.cloudSyncState === 'failed') &&
+            TrackingAPI.getCloudSyncState().isCloudConnected
+          ) {
+            onShipmentUpdated(prevShipment);
+            setFormValidationNotice(savedShip.lastSyncError || 'تعذر تأكيد حفظ تعديل العميل في قاعدة البيانات.');
+            return;
+          }
           onShipmentUpdated(savedShip);
         }
+        setEditingCustomer(null);
+        setSuccessToast(`✓ تم حفظ كافة بيانات ومراحل العميل الرئيسي (${updatedCust.name}) بنجاح`);
+        setTimeout(() => setSuccessToast(null), 3500);
+        await loadConsolidatedMetrics(shipment.id);
       } catch (err: any) {
-        console.warn('Edit primary customer save warning:', err);
+        onShipmentUpdated(prevShipment);
+        setFormValidationNotice(err?.message || 'حدث خطأ أثناء حفظ تعديل العميل الرئيسي على الخادم.');
+      } finally {
+        setIsSaving(false);
       }
       return;
     }
@@ -955,11 +967,9 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     };
 
     onShipmentUpdated(updatedShipment);
-    setEditingCustomer(null);
-    setSuccessToast(`✓ تم حفظ كافة بيانات ومراحل العميل (${enrichedCust.name}) بنجاح`);
-    setTimeout(() => setSuccessToast(null), 3500);
 
     try {
+      setIsSaving(true);
       const cleanId = enrichedCust.phone.replace(/\D/g, '').slice(-6) || String(Date.now()).slice(-6);
       const [savedShip] = await Promise.all([
         TrackingAPI.updateShipment(shipment.id, {
@@ -982,10 +992,25 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         }).catch(() => null),
       ]);
       if (savedShip && savedShip.id) {
+        if (
+          (savedShip.cloudSyncState === 'conflict' || savedShip.cloudSyncState === 'failed') &&
+          TrackingAPI.getCloudSyncState().isCloudConnected
+        ) {
+          onShipmentUpdated(prevShipment);
+          setFormValidationNotice(savedShip.lastSyncError || 'تعذر تأكيد حفظ تعديل العميل في قاعدة البيانات.');
+          return;
+        }
         onShipmentUpdated(savedShip);
       }
+      setEditingCustomer(null);
+      setSuccessToast(`✓ تم حفظ كافة بيانات ومراحل العميل (${enrichedCust.name}) بنجاح`);
+      setTimeout(() => setSuccessToast(null), 3500);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Edit customer save warning:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'حدث خطأ أثناء حفظ تعديل العميل على الخادم.');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -996,9 +1021,17 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     customStatus?: ShipmentStatus,
     silent: boolean = inlineSilent
   ) => {
-    const isCompleted = targetStage === 8 && isDelivered !== false && customStatus !== 'delayed' && customStatus !== 'paused';
+    const isCompleted =
+      targetStage === 8 &&
+      isDelivered !== false &&
+      customStatus !== 'delayed' &&
+      customStatus !== 'paused' &&
+      customStatus !== 'current';
     const isConsolidated = (shipment.additionalCustomers?.length || 0) > 0;
     const adminName = currentUser?.name || 'مدير النظام';
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
+
     const optResult = updateConsolidatedSelectionStage(shipment, {
       targetCustomerIds: [customerId],
       targetStageNumber: targetStage,
@@ -1012,10 +1045,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       onShipmentUpdated(optResult.updatedShipment);
     }
     setEditingCustomerStageId(null);
-    setSuccessToast(
-      `✓ تم تحديث وحفظ مرحلة الطلب (#${targetStage})${silent ? ' بصمت' : ''}`
-    );
-    setTimeout(() => setSuccessToast(null), 3000);
 
     try {
       if (isConsolidated) {
@@ -1028,10 +1057,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           silent,
           adminName,
         });
-        if (indRes.success && indRes.shipment) {
-          onShipmentUpdated(indRes.shipment);
-          await loadConsolidatedMetrics(shipment.id);
+        if (!indRes.success || !indRes.shipment) {
+          onShipmentUpdated(prevShipment);
+          setFormValidationNotice(indRes.error || 'تعذر تأكيد حفظ تحديث مرحلة الطلب.');
+          return;
         }
+        onShipmentUpdated(indRes.shipment);
       } else {
         const serverShip = await TrackingAPI.updateSelectedCustomersStage(
           shipment.id,
@@ -1048,12 +1079,20 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           onShipmentUpdated(serverShip);
         }
       }
+      setSuccessToast(
+        `✓ تم تحديث وحفظ مرحلة الطلب (#${targetStage})${silent ? ' بصمت' : ''}`
+      );
+      setTimeout(() => setSuccessToast(null), 3000);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Background stage update error:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'حدث خطأ أثناء حفظ تحديث مرحلة الطلب.');
     }
   };
 
   const handleRevertCustomerStage = async (customerId: string) => {
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
     const optResult = revertConsolidatedSelectionStage(shipment, {
       targetCustomerIds: [customerId],
       adminName: currentUser?.name || 'مدير النظام',
@@ -1063,8 +1102,6 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       onShipmentUpdated(optResult.updatedShipment);
     }
     setEditingCustomerStageId(null);
-    setSuccessToast('✓ تم إرجاع الطلب للمرحلة السابقة بصمت بدون إشعارات');
-    setTimeout(() => setSuccessToast(null), 3000);
 
     try {
       const serverShip = await TrackingAPI.revertSelectedCustomersStage(
@@ -1075,13 +1112,19 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       if (serverShip && serverShip.id) {
         onShipmentUpdated(serverShip);
       }
+      setSuccessToast('✓ تم إرجاع الطلب للمرحلة السابقة بصمت بدون إشعارات');
+      setTimeout(() => setSuccessToast(null), 3000);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Background customer revert error:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'تعذر إرجاع مرحلة الطلب وحفظ التغيير.');
     }
   };
 
   const handleToggleCustomerDelay = async (customerId: string, currentStatus?: string) => {
     const now = new Date().toISOString();
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
     const isDelayed = currentStatus === 'delayed';
     const nextStatus: ShipmentStatus = isDelayed ? 'current' : 'delayed';
     const isPrimaryTarget =
@@ -1089,9 +1132,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       (Boolean(shipment.customerId) && customerId === shipment.customerId);
 
     if (isPrimaryTarget) {
+      const effPrimaryStage = shipment.primaryOrderOverride?.isExceptionalOverride
+        ? shipment.primaryOrderOverride.currentStageNumber
+        : shipment.currentStageNumber || 1;
       const optResult = updateConsolidatedSelectionStage(shipment, {
         targetCustomerIds: ['primary'],
-        targetStageNumber: shipment.currentStageNumber || 1,
+        targetStageNumber: effPrimaryStage,
         markAsDelivered: false,
         targetStatus: nextStatus,
         silent: true,
@@ -1105,6 +1151,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       const updatedList = currentList.map((c) => {
         if (c.id === customerId) {
           const stageNum = c.currentStageNumber || shipment.currentStageNumber || 1;
+          const differsInStage = stageNum !== (shipment.currentStageNumber || 1);
           return {
             ...c,
             status: nextStatus,
@@ -1118,9 +1165,9 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
               c.orderLocation || shipment.destination,
               false
             ),
-            isStageCustomized: !isDelayed ? true : c.isStageCustomized,
-            excludeFromAutoSync: !isDelayed ? true : c.excludeFromAutoSync,
-            excludeReason: !isDelayed ? 'طرد متأخر' : (c.isStageCustomized ? c.excludeReason : undefined),
+            isStageCustomized: !isDelayed ? true : (differsInStage ? c.isStageCustomized : false),
+            excludeFromAutoSync: !isDelayed ? true : (differsInStage ? c.excludeFromAutoSync : false),
+            excludeReason: !isDelayed ? 'طرد متأخر' : (differsInStage ? c.excludeReason : undefined),
             updatedAt: now,
           };
         }
@@ -1145,8 +1192,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       if (serverShip && serverShip.id) {
         onShipmentUpdated(serverShip);
       }
+      setSuccessToast(!isDelayed ? '✓ تم تسجيل التأخير لهذا الطرد فقط وحفظه بنجاح' : '✓ تم إلغاء التأخير واستئناف الطرد بنجاح');
+      setTimeout(() => setSuccessToast(null), 3000);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Background delay toggle error:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'تعذر حفظ حالة التأخير على الخادم.');
     }
   };
 
@@ -1210,6 +1261,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       }
       onShipmentUpdated(updated);
       setIsBulkModalOpen(false);
+      await loadConsolidatedMetrics(shipment.id);
       setTimeout(() => setSuccessToast(null), 3500);
     } catch (err: any) {
       setFormValidationNotice(err?.message || 'حدث خطأ أثناء تحديث الشحنة والعملاء');
@@ -1219,10 +1271,11 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
   };
 
   const handleRemoveCustomer = async (customerId: string) => {
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
     const currentList = shipment.additionalCustomers || [];
     const updatedList = currentList.filter((c) => c.id !== customerId);
 
-    // Optimistic Update
     onShipmentUpdated({
       ...shipment,
       additionalCustomers: updatedList,
@@ -1230,17 +1283,29 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     });
     setConfirmRemoveId(null);
 
-    // Background sync
     try {
-      await TrackingAPI.updateShipment(shipment.id, {
+      const saved = await TrackingAPI.updateShipment(shipment.id, {
         additionalCustomers: updatedList,
       });
+      if (
+        (saved.cloudSyncState === 'conflict' || saved.cloudSyncState === 'failed') &&
+        TrackingAPI.getCloudSyncState().isCloudConnected
+      ) {
+        onShipmentUpdated(prevShipment);
+        setFormValidationNotice(saved.lastSyncError || 'تعذر تأكيد حذف العميل في قاعدة البيانات.');
+        return;
+      }
+      onShipmentUpdated(saved);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Background remove customer error:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'تعذر حفظ حذف العميل في قاعدة البيانات.');
     }
   };
 
   const handleToggleDelivered = async (customerSubId: string, currentStatus: boolean) => {
+    const prevShipment = shipment;
+    setFormValidationNotice(null);
     const isPrimaryTarget =
       customerSubId === 'primary' ||
       (Boolean(shipment.customerId) && customerSubId === shipment.customerId);
@@ -1285,10 +1350,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           silent: inlineSilent,
           adminName,
         });
-        if (indRes.success && indRes.shipment) {
-          onShipmentUpdated(indRes.shipment);
-          await loadConsolidatedMetrics(shipment.id);
+        if (!indRes.success || !indRes.shipment) {
+          onShipmentUpdated(prevShipment);
+          setFormValidationNotice(indRes.error || 'تعذر تأكيد تحديث حالة التسليم في قاعدة البيانات.');
+          return;
         }
+        onShipmentUpdated(indRes.shipment);
       } else {
         const serverShip = await TrackingAPI.updateSelectedCustomersStage(
           shipment.id,
@@ -1305,8 +1372,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
           onShipmentUpdated(serverShip);
         }
       }
+      setSuccessToast(nextDelivered ? '✓ تم تأكيد تسليم الطرد بنجاح' : '✓ تم إلغاء حالة التسليم بنجاح');
+      setTimeout(() => setSuccessToast(null), 3000);
+      await loadConsolidatedMetrics(shipment.id);
     } catch (err: any) {
-      console.warn('Background delivery toggle error:', err);
+      onShipmentUpdated(prevShipment);
+      setFormValidationNotice(err?.message || 'تعذر حفظ تغيير حالة التسليم على الخادم.');
     }
   };
 
@@ -2131,8 +2202,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                         {auditLogs.length === 0 ? (
                           <p className="text-[11px] text-slate-500">لا توجد سجلات تدقيق مسجلة بعد.</p>
                         ) : (
-                          auditLogs.slice(0, 10).map((log) => (
-                            <div key={log.id} className="p-2 rounded-xl bg-white border border-slate-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          auditLogs.slice(0, 10).map((log, logIdx) => (
+                            <div key={`${log.id || 'log'}-${logIdx}`} className="p-2 rounded-xl bg-white border border-slate-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                               <div>
                                 <span className="font-black text-[#1A3668]">{log.details}</span>
                                 <span className="text-[10px] text-slate-500 block">بواسطة: {log.performedBy}</span>
@@ -2874,6 +2945,9 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                         isDelivered: cust.isDelivered,
                                         deliveryDate: cust.deliveryDate,
                                         stages: cust.stages,
+                                        isExceptionalOverride: cust.isExceptionalOverride,
+                                        exceptionalNote: cust.exceptionalNote,
+                                        differsFromMasterStage: cust.differsFromMasterStage,
                                       }
                                     : shipment.additionalCustomers?.find((c) => c.id === cust.id) || {
                                         id: cust.id,
@@ -3103,12 +3177,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                     </div>
                   ) : (
                     <div className="max-h-48 overflow-y-auto space-y-1.5">
-                      {(shipment.additionalCustomers || []).map((ac) => {
+                      {(shipment.additionalCustomers || []).map((ac, acIdx) => {
                         const isExcluded = bulkExcludedIds.includes(ac.id);
                         const smart = shouldSmartExcludeCustomer(ac);
                         return (
                           <div
-                            key={ac.id}
+                            key={`${ac.id || 'ac'}-${acIdx}`}
                             onClick={() =>
                               setBulkExcludedIds((prev) =>
                                 prev.includes(ac.id) ? prev.filter((x) => x !== ac.id) : [...prev, ac.id]
@@ -3188,12 +3262,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                   </div>
 
                   <div className="max-h-52 overflow-y-auto space-y-1.5">
-                    {allCustomers.map((c) => {
+                    {allCustomers.map((c, cIdx) => {
                       const tId = c.isPrimary ? 'primary' : c.id;
                       const isChecked = bulkSelectedTargetIds.includes(tId);
                       return (
                         <div
-                          key={tId}
+                          key={`${tId || 'cust'}-${cIdx}`}
                           onClick={() =>
                             setBulkSelectedTargetIds((prev) =>
                               prev.includes(tId) ? prev.filter((x) => x !== tId) : [...prev, tId]

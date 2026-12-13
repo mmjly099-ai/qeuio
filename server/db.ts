@@ -502,19 +502,20 @@ export class ServerDatabase {
       });
     }
 
-    // Default Seed
+    // Default Seed (deep cloned so no instance ever mutates shared initial constants)
+    const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
     const initial: DatabaseSchema = {
-      shipments: INITIAL_DEMO_SHIPMENTS,
+      shipments: clone(INITIAL_DEMO_SHIPMENTS),
       events: initialEvents,
-      notifications: INITIAL_DEMO_NOTIFICATIONS,
-      settings: DEFAULT_SETTINGS,
-      agents: DEFAULT_DELIVERY_AGENTS,
+      notifications: clone(INITIAL_DEMO_NOTIFICATIONS),
+      settings: clone(DEFAULT_SETTINGS),
+      agents: clone(DEFAULT_DELIVERY_AGENTS),
       customers: this.extractInitialCustomers(INITIAL_DEMO_SHIPMENTS),
-      pointsLedger: INITIAL_DEMO_POINTS_LEDGER,
-      rewards: INITIAL_DEMO_REWARDS,
-      redemptions: INITIAL_DEMO_REDEMPTIONS,
-      referrals: INITIAL_DEMO_REFERRALS,
-      loyaltySettings: DEFAULT_LOYALTY_SETTINGS,
+      pointsLedger: clone(INITIAL_DEMO_POINTS_LEDGER),
+      rewards: clone(INITIAL_DEMO_REWARDS),
+      redemptions: clone(INITIAL_DEMO_REDEMPTIONS),
+      referrals: clone(INITIAL_DEMO_REFERRALS),
+      loyaltySettings: clone(DEFAULT_LOYALTY_SETTINGS),
       auditLogs: [],
     };
     this.saveData(initial);
@@ -704,13 +705,22 @@ export class ServerDatabase {
 
     const activeStage = (preparedBase.stages || []).find((st) => st.stageNumber === (preparedBase.currentStageNumber || 1));
     const normalizedOrders = ensureConsolidatedOrders(preparedBase, this.data.settings);
+    const existingRecord = this.data.shipments.find((s) => s.id === preparedBase.id);
+    const prevVer = existingRecord ? Math.max(1, Number(existingRecord.version ?? existingRecord.syncVersion ?? 1)) : 0;
+    const baseVer = Math.max(prevVer, Number(preparedBase.version ?? preparedBase.syncVersion ?? 1), 1);
     const normalizedShipment: Shipment = {
       ...preparedBase,
+      version: baseVer,
+      syncVersion: baseVer,
       orders: normalizedOrders,
       stageStartedAt: preparedBase.stageStartedAt || activeStage?.startedAt || preparedBase.createdAt,
       stageEstimatedAt: preparedBase.stageEstimatedAt || activeStage?.estimatedAt || null,
       stageDurationDays: preparedBase.stageDurationDays || activeStage?.durationDays || 1,
-      consolidatedSyncStatus: 'synced',
+      consolidatedSyncStatus: computeConsolidatedSyncStatus(
+        preparedBase.currentStageNumber || 1,
+        normalizedOrders,
+        preparedBase.status
+      ),
       lastSyncedAt: now,
     };
 
@@ -890,10 +900,16 @@ export class ServerDatabase {
     }
 
     const activeMasterStage = (updated.stages || []).find((st) => st.stageNumber === (updated.currentStageNumber || 1));
+    const prevVersion = Math.max(1, Number(current.version ?? current.syncVersion ?? 1));
+    const incomingVer = Number(sanitizedUpdates.version ?? sanitizedUpdates.syncVersion ?? 0);
+    const nextVersion = Math.max(prevVersion + 1, Number.isFinite(incomingVer) ? incomingVer : 0);
+    updated.version = nextVersion;
+    updated.syncVersion = nextVersion;
     updated.orders = ensureConsolidatedOrders(updated, this.data.settings);
     updated.consolidatedSyncStatus = computeConsolidatedSyncStatus(
       updated.currentStageNumber,
-      updated.orders
+      updated.orders,
+      updated.status
     );
     updated.stageStartedAt = updated.stageStartedAt || activeMasterStage?.startedAt || updated.createdAt;
     updated.stageEstimatedAt = updated.stageEstimatedAt || activeMasterStage?.estimatedAt || null;
@@ -1104,10 +1120,13 @@ export class ServerDatabase {
     hasChanged?: boolean;
     shipment?: Shipment;
     affectedOrdersCount?: number;
+    ordersUpdatedCount?: number;
     untouchedOrdersCount?: number;
     notifications?: ShipmentNotification[];
     sentCount?: number;
     failedCount?: number;
+    notificationsSentCount?: number;
+    notificationsFailedCount?: number;
     skippedDuplicates?: number;
     error?: string;
   }> {
@@ -1153,6 +1172,15 @@ export class ServerDatabase {
       };
     }
 
+    const nextMasterVersion = Math.max(1, Number(current.version ?? current.syncVersion ?? 1)) + 1;
+    evalRes.updatedShipment.version = nextMasterVersion;
+    evalRes.updatedShipment.syncVersion = nextMasterVersion;
+    evalRes.updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      evalRes.updatedShipment.currentStageNumber,
+      evalRes.updatedShipment.orders || [],
+      evalRes.updatedShipment.status
+    );
+
     this.data.shipments[idx] = evalRes.updatedShipment;
     this.syncCustomersFromShipment(evalRes.updatedShipment);
 
@@ -1194,10 +1222,13 @@ export class ServerDatabase {
       hasChanged: true,
       shipment: evalRes.updatedShipment,
       affectedOrdersCount: totalUpdatedOrders,
+      ordersUpdatedCount: totalUpdatedOrders,
       untouchedOrdersCount: 0,
       notifications: dispatchRes.results,
       sentCount: dispatchRes.sentCount,
       failedCount: dispatchRes.failedCount,
+      notificationsSentCount: dispatchRes.sentCount,
+      notificationsFailedCount: dispatchRes.failedCount,
       skippedDuplicates: dispatchRes.skippedCount,
     };
   }
@@ -1308,6 +1339,15 @@ export class ServerDatabase {
         error: 'تعذر تنفيذ التحديث الفردي لطلب العميل المحدد',
       };
     }
+
+    const nextIndVersion = Math.max(1, Number(current.version ?? current.syncVersion ?? 1)) + 1;
+    res.updatedShipment.version = nextIndVersion;
+    res.updatedShipment.syncVersion = nextIndVersion;
+    res.updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      res.updatedShipment.currentStageNumber,
+      res.updatedShipment.orders || [],
+      res.updatedShipment.status
+    );
 
     this.data.shipments[idx] = res.updatedShipment;
     this.syncCustomersFromShipment(res.updatedShipment);
@@ -1475,6 +1515,8 @@ export class ServerDatabase {
       .filter(
         (ord) =>
           ord.currentStageNumber !== shipment.currentStageNumber ||
+          ord.status !== shipment.status ||
+          Boolean(ord.differsFromMasterStage) ||
           Boolean(ord.isExceptionalOverride)
       )
       .map((ord) => ord.orderId);
@@ -1597,100 +1639,151 @@ export class ServerDatabase {
     // Prefer the freshest, highest-version, non-test record when duplicate tracking numbers exist
     trackingMatches = [...trackingMatches].sort(compareCustomerShipmentPriority);
 
+    const buildCustomerCandidatesForShipment = (
+      s: Shipment,
+      rawPhone: string
+    ): Array<{ customer: ShipmentCustomer; order: ShipmentOrder }> => {
+      const shipmentOrders = ensureConsolidatedOrders(s, this.data.settings);
+      const entries: Array<{ customer: ShipmentCustomer; order: ShipmentOrder }> = [];
+
+      if (isPhoneMatching(s.phone, rawPhone)) {
+        const pOverride = s.primaryOrderOverride?.isExceptionalOverride ? s.primaryOrderOverride : undefined;
+        const pStatus: ShipmentStatus = pOverride?.status || s.status;
+        const pIsDelivered = Boolean(pOverride ? pOverride.isDelivered || pOverride.status === 'completed' : s.status === 'completed');
+        const pStageNum = pIsDelivered ? 8 : Math.max(1, Math.min(8, Number(pOverride?.currentStageNumber || s.currentStageNumber || 1)));
+        const pCfg = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === pStageNum);
+        const primaryCust: ShipmentCustomer = {
+          id: s.customerId || 'primary',
+          orderId: pOverride?.orderId || s.orderId || `ord-${s.id}-primary`,
+          name: s.customerName,
+          phone: s.phone,
+          customerOrderNumber: s.customerOrderNumber || s.orderNumber,
+          shipmentSource: s.shipmentSource || s.orderWebsite,
+          orderWebsite: s.orderWebsite || s.shipmentSource,
+          orderLocation: s.orderLocation || s.destination,
+          deliveryAddress: s.orderLocation || s.destination,
+          orderDate: s.orderDate,
+          totalAmount: s.totalAmount ?? s.originalOrderPrice,
+          paidAmount: s.paidAmount,
+          remainingAmount: s.remainingAmount,
+          itemsCount: s.piecesCount,
+          currentStageNumber: pStageNum,
+          currentStage: pIsDelivered ? 'تم التسليم بنجاح' : (pOverride?.currentStage || pCfg?.stageName || s.currentStage),
+          status: pIsDelivered ? 'completed' : pStatus,
+          isDelivered: pIsDelivered,
+          deliveryDate: pIsDelivered ? (pOverride?.deliveryDate || s.deliveryDate || s.deliveredAt) : undefined,
+          stages: pOverride?.stages && pOverride.stages.length > 0 ? pOverride.stages : s.stages,
+          ...(pOverride
+            ? {
+                isExceptionalOverride: true,
+                exceptionalOverrideAt: pOverride.exceptionalOverrideAt,
+                exceptionalOverrideBy: pOverride.exceptionalOverrideBy,
+                exceptionalNote: pOverride.exceptionalNote,
+                differsFromMasterStage: pOverride.differsFromMasterStage,
+              }
+            : {}),
+        };
+        const primaryOrd =
+          shipmentOrders.find((o) => o.isPrimary) ||
+          shipmentOrders.find((o) => o.orderId === primaryCust.orderId) ||
+          shipmentOrders[0];
+        entries.push({ customer: primaryCust, order: primaryOrd });
+      }
+
+      if (s.additionalCustomers && s.additionalCustomers.length > 0) {
+        for (const found of s.additionalCustomers) {
+          if (!found || !isPhoneMatching(found.phone, rawPhone)) continue;
+          const rawStageNum = found.currentStageNumber || s.currentStageNumber || 1;
+          const rawCustStatus = found.status;
+          const isCustDelivered = Boolean(
+            found.isDelivered ||
+              rawCustStatus === 'completed' ||
+              (rawStageNum >= 8 &&
+                rawCustStatus !== 'paused' &&
+                rawCustStatus !== 'delayed' &&
+                rawCustStatus !== 'current')
+          );
+          const custStageNum = isCustDelivered ? 8 : Math.max(1, Math.min(8, Number(rawStageNum)));
+          const stageCfg = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === custStageNum);
+          const custStatus: ShipmentStatus = isCustDelivered
+            ? 'completed'
+            : rawCustStatus && rawCustStatus !== 'completed'
+            ? rawCustStatus
+            : s.status === 'completed'
+            ? 'current'
+            : s.status || 'current';
+          const trimmedStage = found.currentStage?.trim();
+          const pointsElsewhere = Boolean(
+            trimmedStage &&
+              DEFAULT_STAGE_CONFIG.some(
+                (cfg) => cfg.stageName === trimmedStage && cfg.stageNumber !== custStageNum
+              )
+          );
+          const subCust: ShipmentCustomer = {
+            ...found,
+            orderId: found.orderId || `ord-${s.id}-${found.id}`,
+            currentStageNumber: custStageNum,
+            currentStage: isCustDelivered
+              ? 'تم التسليم بنجاح'
+              : !pointsElsewhere && trimmedStage && trimmedStage !== 'تم التسليم بنجاح'
+              ? trimmedStage
+              : stageCfg?.stageName || s.currentStage,
+            status: custStatus,
+            isDelivered: isCustDelivered,
+          };
+          const subOrd =
+            shipmentOrders.find(
+              (o) => !o.isPrimary && (o.orderId === subCust.orderId || o.customerId === found.id)
+            ) ||
+            shipmentOrders.find((o) => o.customerId === found.id) ||
+            shipmentOrders[0];
+          entries.push({ customer: subCust, order: subOrd });
+        }
+      }
+
+      return entries;
+    };
+
     let matchedShipment: Shipment | undefined;
     let matchedCustomerInfo: ShipmentCustomer | undefined;
+    let matchedOrder: ShipmentOrder | undefined;
+    let ownCandidates: Array<{ customer: ShipmentCustomer; order: ShipmentOrder }> = [];
 
-    // Match by phone (returns strictly ONE shipment owned by this phone)
+    // Match by phone across primary AND all additional customers owned by this phone
     if (cleanPhone) {
       for (const s of trackingMatches) {
-        // Check primary customer (respecting isolated primaryOrderOverride if present)
-        if (isPhoneMatching(s.phone, phone!)) {
-          matchedShipment = s;
-          const pOverride = s.primaryOrderOverride?.isExceptionalOverride ? s.primaryOrderOverride : undefined;
-          const pStatus: ShipmentStatus = pOverride?.status || s.status;
-          const pIsDelivered = Boolean(pOverride ? pOverride.isDelivered || pOverride.status === 'completed' : s.status === 'completed');
-          const pStageNum = pIsDelivered ? 8 : Math.max(1, Math.min(8, Number(pOverride?.currentStageNumber || s.currentStageNumber || 1)));
-          const pCfg = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === pStageNum);
-          matchedCustomerInfo = {
-            id: s.customerId || 'primary',
-            orderId: pOverride?.orderId || s.orderId || `ord-${s.id}-primary`,
-            name: s.customerName,
-            phone: s.phone,
-            customerOrderNumber: s.customerOrderNumber || s.orderNumber,
-            shipmentSource: s.shipmentSource || s.orderWebsite,
-            orderWebsite: s.orderWebsite || s.shipmentSource,
-            orderLocation: s.orderLocation || s.destination,
-            deliveryAddress: s.orderLocation || s.destination,
-            orderDate: s.orderDate,
-            totalAmount: s.totalAmount ?? s.originalOrderPrice,
-            paidAmount: s.paidAmount,
-            remainingAmount: s.remainingAmount,
-            itemsCount: s.piecesCount,
-            currentStageNumber: pStageNum,
-            currentStage: pIsDelivered ? 'تم التسليم بنجاح' : (pOverride?.currentStage || pCfg?.stageName || s.currentStage),
-            status: pIsDelivered ? 'completed' : pStatus,
-            isDelivered: pIsDelivered,
-            deliveryDate: pIsDelivered ? (pOverride?.deliveryDate || s.deliveryDate || s.deliveredAt) : undefined,
-            stages: pOverride?.stages && pOverride.stages.length > 0 ? pOverride.stages : s.stages,
-            ...(pOverride
-              ? {
-                  isExceptionalOverride: true,
-                  exceptionalOverrideAt: pOverride.exceptionalOverrideAt,
-                  exceptionalOverrideBy: pOverride.exceptionalOverrideBy,
-                  exceptionalNote: pOverride.exceptionalNote,
-                  differsFromMasterStage: pOverride.differsFromMasterStage,
-                }
-              : {}),
-          };
-          break;
+        const candidates = buildCustomerCandidatesForShipment(s, phone!);
+        if (candidates.length === 0) continue;
+
+        matchedShipment = s;
+        ownCandidates = candidates;
+
+        // Pick specific order when requestedOrderId / requestedCustomerId / customerOrderNumber query matches one of caller's own orders
+        let selected = candidates.find(
+          (cand) =>
+            (requestedOrderId &&
+              (cand.order?.orderId === requestedOrderId ||
+                cand.order?.id === requestedOrderId ||
+                cand.order?.orderNumber === requestedOrderId ||
+                cand.customer.orderId === requestedOrderId ||
+                cand.customer.customerOrderNumber === requestedOrderId)) ||
+            (requestedCustomerId &&
+              (cand.customer.id === requestedCustomerId || cand.order?.customerId === requestedCustomerId))
+        );
+
+        if (!selected && !isTrackingMatching(s.trackingNumber, trackingNumber!)) {
+          selected = candidates.find((cand) =>
+            isTrackingMatching(cand.customer.customerOrderNumber || cand.order?.orderNumber || '', trackingNumber!)
+          );
         }
 
-        // Check additional customers in consolidated shipment
-        if (s.additionalCustomers && s.additionalCustomers.length > 0) {
-          const found = s.additionalCustomers.find((c) => isPhoneMatching(c.phone, phone!));
-          if (found) {
-            matchedShipment = s;
-            const rawStageNum = found.currentStageNumber || s.currentStageNumber || 1;
-            const rawCustStatus = found.status;
-            const isCustDelivered = Boolean(
-              found.isDelivered ||
-                rawCustStatus === 'completed' ||
-                (rawStageNum >= 8 &&
-                  rawCustStatus !== 'paused' &&
-                  rawCustStatus !== 'delayed' &&
-                  rawCustStatus !== 'current')
-            );
-            const custStageNum = isCustDelivered ? 8 : Math.max(1, Math.min(8, Number(rawStageNum)));
-            const stageCfg = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === custStageNum);
-            const custStatus: ShipmentStatus = isCustDelivered
-              ? 'completed'
-              : rawCustStatus && rawCustStatus !== 'completed'
-              ? rawCustStatus
-              : s.status === 'completed'
-              ? 'current'
-              : s.status || 'current';
-            const trimmedStage = found.currentStage?.trim();
-            const pointsElsewhere = Boolean(
-              trimmedStage &&
-                DEFAULT_STAGE_CONFIG.some(
-                  (cfg) => cfg.stageName === trimmedStage && cfg.stageNumber !== custStageNum
-                )
-            );
-            matchedCustomerInfo = {
-              ...found,
-              orderId: found.orderId || `ord-${s.id}-${found.id}`,
-              currentStageNumber: custStageNum,
-              currentStage: isCustDelivered
-                ? 'تم التسليم بنجاح'
-                : !pointsElsewhere && trimmedStage && trimmedStage !== 'تم التسليم بنجاح'
-                ? trimmedStage
-                : stageCfg?.stageName || s.currentStage,
-              status: custStatus,
-              isDelivered: isCustDelivered,
-            };
-            break;
-          }
+        if (!selected) {
+          selected = candidates[0];
         }
+
+        matchedCustomerInfo = selected.customer;
+        matchedOrder = selected.order;
+        break;
       }
     }
 
@@ -1732,6 +1825,9 @@ export class ServerDatabase {
         deliveryDate: matchedShipment.deliveryDate || matchedShipment.deliveredAt,
         stages: matchedShipment.stages,
       };
+      const shipmentOrders = ensureConsolidatedOrders(matchedShipment, this.data.settings);
+      matchedOrder = shipmentOrders[0];
+      ownCandidates = matchedOrder ? [{ customer: matchedCustomerInfo, order: matchedOrder }] : [];
     }
 
     if (!matchedShipment || !matchedCustomerInfo) {
@@ -1742,21 +1838,28 @@ export class ServerDatabase {
       };
     }
 
-    const shipmentOrders = ensureConsolidatedOrders(matchedShipment, this.data.settings);
-    const matchedOrder =
-      shipmentOrders.find(
-        (o) =>
-          o.customerId === matchedCustomerInfo!.id ||
-          isPhoneMatching(o.customerPhone, matchedCustomerInfo!.phone)
-      ) || shipmentOrders[0];
+    if (!matchedOrder) {
+      const shipmentOrders = ensureConsolidatedOrders(matchedShipment, this.data.settings);
+      matchedOrder =
+        shipmentOrders.find(
+          (o) =>
+            o.orderId === matchedCustomerInfo!.orderId ||
+            o.customerId === matchedCustomerInfo!.id ||
+            isPhoneMatching(o.customerPhone, matchedCustomerInfo!.phone)
+        ) || shipmentOrders[0];
+    }
 
-    // Strict ownership verification: reject attempts to tamper with another customer's orderId or customerId
+    // Strict ownership verification: reject attempts to tamper with ANOTHER customer's orderId or customerId
     if (
       requestedOrderId &&
-      matchedOrder &&
-      requestedOrderId !== matchedOrder.orderId &&
-      requestedOrderId !== matchedOrder.id &&
-      requestedOrderId !== matchedOrder.orderNumber
+      !ownCandidates.some(
+        (c) =>
+          c.order?.orderId === requestedOrderId ||
+          c.order?.id === requestedOrderId ||
+          c.order?.orderNumber === requestedOrderId ||
+          c.customer.orderId === requestedOrderId ||
+          c.customer.customerOrderNumber === requestedOrderId
+      )
     ) {
       return {
         success: false,
@@ -1767,8 +1870,9 @@ export class ServerDatabase {
 
     if (
       requestedCustomerId &&
-      requestedCustomerId !== matchedCustomerInfo.id &&
-      requestedCustomerId !== matchedOrder?.customerId
+      !ownCandidates.some(
+        (c) => c.customer.id === requestedCustomerId || c.order?.customerId === requestedCustomerId
+      )
     ) {
       return {
         success: false,
@@ -1797,10 +1901,20 @@ export class ServerDatabase {
       phone: matchedCustomerInfo.phone,
     });
 
+    const ownScopedShipments =
+      ownCandidates.length > 1
+        ? ownCandidates.map((cand) =>
+            stripInvoiceFieldsFromShipment(
+              sanitizeShipmentForCustomer(matchedShipment!, cand.customer, cand.order)
+            )
+          )
+        : undefined;
+
     return {
       success: true,
       statusCode: 200,
       shipment: stripInvoiceFieldsFromShipment(sanitizedShipment),
+      ...(ownScopedShipments ? { shipments: ownScopedShipments } : {}),
       matchedCustomer: { ...matchedCustomerInfo, notes: undefined, packageDetails: undefined },
       matchedOrder: sanitizedShipment.orders?.[0],
       events,
@@ -1957,17 +2071,27 @@ export class ServerDatabase {
     for (const s of this.data.shipments) {
       const orders = ensureConsolidatedOrders(s, this.data.settings);
       const isPrimaryMatch = isPhoneMatching(s.phone, phone);
-      const subMatch = s.additionalCustomers?.find((c) => isPhoneMatching(c.phone, phone));
-      if (!isPrimaryMatch && !subMatch) continue;
+      const matchingSubs = (s.additionalCustomers || []).filter((c) => isPhoneMatching(c.phone, phone));
+      if (!isPrimaryMatch && matchingSubs.length === 0) continue;
 
-      const matchedOrd = orders.find(
-        (o) =>
-          (isPrimaryMatch && o.isPrimary) ||
-          (subMatch && (o.customerId === subMatch.id || isPhoneMatching(o.customerPhone, subMatch.phone))) ||
-          isPhoneMatching(o.customerPhone, phone)
-      );
+      if (isPrimaryMatch) {
+        const primaryOrd =
+          orders.find((o) => o.isPrimary) ||
+          orders.find((o) => isPhoneMatching(o.customerPhone, phone)) ||
+          null;
+        sanitizedList.push(stripInvoiceFieldsFromShipment(sanitizeShipmentForCustomer(s, null, primaryOrd)));
+      }
 
-      sanitizedList.push(sanitizeShipmentForCustomer(s, subMatch || null, matchedOrd || null));
+      for (const subMatch of matchingSubs) {
+        if (isPrimaryMatch && (subMatch.id === 'primary' || subMatch.id === s.customerId)) continue;
+        const subOrd =
+          orders.find(
+            (o) => !o.isPrimary && (o.orderId === subMatch.orderId || o.customerId === subMatch.id)
+          ) ||
+          orders.find((o) => o.customerId === subMatch.id) ||
+          null;
+        sanitizedList.push(stripInvoiceFieldsFromShipment(sanitizeShipmentForCustomer(s, subMatch, subOrd)));
+      }
     }
 
     const dedupedList = deduplicateCustomerShipmentsByTracking(sanitizedList, phone);

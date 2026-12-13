@@ -320,6 +320,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  // Keep open child modals synchronized with live shipment updates (real-time / cloud / sibling mutations)
+  useEffect(() => {
+    if (consolidatedModalShipment) {
+      const fresh = shipments.find((s) => s.id === consolidatedModalShipment.id);
+      if (fresh && fresh !== consolidatedModalShipment) {
+        setConsolidatedModalShipment(fresh);
+      }
+    }
+    if (stageModalShipment) {
+      const fresh = shipments.find((s) => s.id === stageModalShipment.id);
+      if (fresh && fresh !== stageModalShipment) {
+        setStageModalShipment(fresh);
+      }
+    }
+    if (editModalShipment) {
+      const fresh = shipments.find((s) => s.id === editModalShipment.id);
+      if (fresh && fresh !== editModalShipment) {
+        setEditModalShipment(fresh);
+      }
+    }
+  }, [shipments]);
+
   const handleDownloadMigrationBackup = () => {
     const raw = TrackingAPI.getLastMigrationBackupJson();
     if (!raw) {
@@ -856,7 +878,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       setShipments((prev) => prev.map((s) => (s.id === shipmentId ? updated : s)));
-      if (options?.silent) {
+      if ((updated.cloudSyncState === 'failed' || updated.cloudSyncState === 'conflict') && TrackingAPI.getCloudSyncState().isCloudConnected) {
+        showToast(updated.lastSyncError || 'تعذر تأكيد الحفظ في قاعدة البيانات السحابية.', 'error');
+      } else if (options?.silent) {
         showToast('تم تعديل المرحلة بصمت بدون إرسال إشعارات للعميل', 'success');
       } else if (isSingleTargetInConsolidated) {
         showToast('تم تحديث طلب العميل الفردي بشكل مستقل دون التأثير على الشحنة الرئيسية', 'success');
@@ -864,8 +888,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         showToast('تم تحديث مرحلة الشحنة بنجاح', 'success');
       }
       loadAllData(false);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to update stage:', err);
+      showToast(err?.message || 'تعذر حفظ تحديث المرحلة في قاعدة البيانات.', 'error');
       loadAllData(false);
     }
   };
@@ -1679,8 +1704,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="bg-rose-100/80 dark:bg-rose-900/40 rounded-xl p-2.5 text-[11px] space-y-1">
                   <p className="font-black">المسارات التي تعذر تصديرها:</p>
                   <ul className="list-disc list-inside space-y-0.5">
-                    {firestoreBackupResult.manifest.failedCollections.map((fc) => (
-                      <li key={fc.name}>
+                    {firestoreBackupResult.manifest.failedCollections.map((fc, fcIdx) => (
+                      <li key={`${fc.name}-${fcIdx}`}>
                         <span className="font-mono font-bold">{fc.name}</span> ({fc.status}
                         {fc.errorCode ? ` / ${fc.errorCode}` : ''}): {fc.error}
                       </li>
@@ -1690,9 +1715,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
 
               <div className="flex flex-wrap gap-1.5 text-[10px]">
-                {firestoreBackupResult.manifest.collections.map((c) => (
+                {firestoreBackupResult.manifest.collections.map((c, cIdx) => (
                   <span
-                    key={c.name}
+                    key={`${c.name}-${cIdx}`}
                     className={`px-2 py-0.5 rounded-md font-mono font-bold border ${
                       c.status === 'complete'
                         ? 'bg-emerald-100/80 dark:bg-emerald-900/40 border-emerald-300/60'
@@ -2245,7 +2270,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   s.additionalCustomers.filter(
                                     (ac) =>
                                       Boolean(ac.isExceptionalOverride) ||
-                                      (ac.currentStageNumber || 1) !== s.currentStageNumber
+                                      (ac.currentStageNumber || 1) !== s.currentStageNumber ||
+                                      Boolean(ac.status && ac.status !== s.status)
                                   ).length;
                                 const isSynced =
                                   s.consolidatedSyncStatus !== 'out_of_sync' &&
@@ -2741,9 +2767,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
-                  {shipments.map((s) => (
+                  {shipments.map((s, sIdx) => (
                     <button
-                      key={`mute-ship-${s.id}`}
+                      key={`mute-ship-${s.id || 'ship'}-${sIdx}`}
                       type="button"
                       onClick={() => handleToggleShipmentSilentNotifications(s)}
                       className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer border ${

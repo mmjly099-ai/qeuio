@@ -1063,9 +1063,18 @@ function buildSanitizedPublicEntry(
   const matchedOrder =
     orders.find(
       (o) =>
-        o.customerId === matchedCustomer.id ||
-        isPhoneMatchLocal(o.customerPhone, matchedCustomer.phone)
-    ) || orders[0] || null;
+        (matchedCustomer.orderId && o.orderId === matchedCustomer.orderId) ||
+        o.customerId === matchedCustomer.id
+    ) ||
+    orders.find((o) => isPhoneMatchLocal(o.customerPhone, matchedCustomer.phone)) ||
+    orders[0] ||
+    null;
+
+  const ownOrdersForPhone = orders.filter(
+    (o) =>
+      o.customerId === matchedCustomer.id ||
+      isPhoneMatchLocal(o.customerPhone, matchedCustomer.phone)
+  );
 
   const rawSanitized = stripInvoiceFieldsFromShipment(
     sanitizeShipmentForCustomer(shipment, matchedCustomer, matchedOrder)
@@ -1075,7 +1084,14 @@ function buildSanitizedPublicEntry(
   delete safeShipment.notes;
   delete safeShipment.primaryOrderOverride;
   if (Array.isArray(safeShipment.orders)) {
-    safeShipment.orders = safeShipment.orders.slice(0, 1);
+    if (ownOrdersForPhone.length > 1) {
+      const prioritized = matchedOrder
+        ? [matchedOrder, ...ownOrdersForPhone.filter((o) => o.orderId !== matchedOrder.orderId)]
+        : ownOrdersForPhone;
+      safeShipment.orders = sanitizeForFirestore(prioritized.slice(0, 10));
+    } else {
+      safeShipment.orders = safeShipment.orders.slice(0, 1);
+    }
   } else {
     delete safeShipment.orders;
   }
@@ -1524,21 +1540,35 @@ export const FirebaseStore = {
       const sanitizedList: Shipment[] = [];
       for (const s of allShipments) {
         if (!s || !s.id) continue;
-        const isPrimaryMatch = isPhoneMatchLocal(s.phone, samplePhone);
-        const subMatch = s.additionalCustomers?.find((c) => isPhoneMatchLocal(c.phone, samplePhone));
-        if (!isPrimaryMatch && !subMatch) continue;
-
-        const matchedCust = isPrimaryMatch
-          ? buildMatchedCustomerForPrimary(s)
-          : buildMatchedCustomerForSub(s, subMatch!);
-        const built = buildSanitizedPublicEntry(s, matchedCust, [], [], settings);
-        const compactShip = stripInvoiceFieldsFromShipment({
-          ...(built.safeShipment as Record<string, any>),
-        });
-        sanitizedList.push(compactShip as Shipment);
+        const matchingCustomers: ShipmentCustomer[] = [];
+        if (isPhoneMatchLocal(s.phone, samplePhone)) {
+          matchingCustomers.push(buildMatchedCustomerForPrimary(s));
+        }
+        if (Array.isArray(s.additionalCustomers)) {
+          for (const sub of s.additionalCustomers) {
+            if (sub && isPhoneMatchLocal(sub.phone, samplePhone)) {
+              matchingCustomers.push(buildMatchedCustomerForSub(s, sub));
+            }
+          }
+        }
+        for (const matchedCust of matchingCustomers) {
+          const built = buildSanitizedPublicEntry(s, matchedCust, [], [], settings);
+          const compactShip = stripInvoiceFieldsFromShipment({
+            ...(built.safeShipment as Record<string, any>),
+            ...(built.safeMatchedOrder?.orderId ? { orderId: built.safeMatchedOrder.orderId } : {}),
+          });
+          sanitizedList.push(compactShip as Shipment);
+        }
       }
 
-      const deduped = Array.from(new Map(sanitizedList.map((item) => [item.id, item])).values()).slice(0, 100);
+      const deduped = Array.from(
+        new Map(
+          sanitizedList.map((item) => [
+            `${item.id}::${item.orderId || item.orders?.[0]?.orderId || item.customerOrderNumber || 'primary'}`,
+            item,
+          ])
+        ).values()
+      ).slice(0, 100);
       const payload = sanitizeForFirestore({
         phoneKey,
         isPublicLookup: true,
@@ -1762,7 +1792,18 @@ export const FirebaseStore = {
         return { found: false, reachable: false, statusCode: 503 };
       }
 
-      const matchedOrder = matchedDoc.matchedOrder || matchedDoc.shipment?.orders?.[0];
+      const ownOrdersList: any[] = Array.isArray(matchedDoc.shipment?.orders)
+        ? matchedDoc.shipment.orders
+        : [];
+      const requestedOwnOrder = options?.orderId
+        ? ownOrdersList.find(
+            (o) =>
+              o.orderId === options.orderId ||
+              o.id === options.orderId ||
+              o.orderNumber === options.orderId
+          )
+        : undefined;
+      const matchedOrder = requestedOwnOrder || matchedDoc.matchedOrder || ownOrdersList[0];
       const matchedCust = matchedDoc.matchedCustomer;
 
       if (

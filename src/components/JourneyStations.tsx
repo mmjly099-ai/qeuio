@@ -87,7 +87,7 @@ export const JourneyStations: React.FC<JourneyStationsProps> = ({ shipment: rawS
 
           return (
             <div
-              key={st.id}
+              key={`${st.id || st.stageNumber}-${index}`}
               className={`min-w-[270px] sm:min-w-0 rounded-2xl p-4 transition-all flex flex-col justify-between ${
                 isCurrent
                   ? 'bg-white dark:bg-[#132240] border-2 border-[#C5A059] shadow-sm ring-1 ring-[#C5A059]/30'

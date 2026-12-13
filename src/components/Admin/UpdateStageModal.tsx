@@ -535,12 +535,12 @@ export const UpdateStageModal: React.FC<UpdateStageModalProps> = ({
                     </div>
 
                     <div className="max-h-44 overflow-y-auto space-y-1.5 pr-0.5">
-                      {additionalCustomers.map((ac) => {
+                      {additionalCustomers.map((ac, acIdx) => {
                         const isExcluded = excludedCustomerIds.includes(ac.id);
                         const smartReason = smartExcludeMap.get(ac.id);
                         return (
                           <label
-                            key={ac.id}
+                            key={`excl-ac-${ac.id || 'ac'}-${acIdx}`}
                             onClick={() => toggleExcludedCustomer(ac.id)}
                             className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 cursor-pointer transition-all text-xs ${
                               isExcluded
@@ -685,12 +685,12 @@ export const UpdateStageModal: React.FC<UpdateStageModalProps> = ({
                         );
                       })()}
 
-                      {additionalCustomers.map((ac) => {
+                      {additionalCustomers.map((ac, acIdx) => {
                         const isChecked = selectedTargetIds.includes(ac.id);
                         const smartReason = smartExcludeMap.get(ac.id);
                         return (
                           <label
-                            key={ac.id}
+                            key={`sel-ac-${ac.id || 'ac'}-${acIdx}`}
                             onClick={() => toggleTargetCustomer(ac.id)}
                             className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 cursor-pointer transition-all text-xs ${
                               isChecked

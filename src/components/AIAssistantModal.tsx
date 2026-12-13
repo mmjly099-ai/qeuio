@@ -253,11 +253,11 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
 
           {/* Messages Area */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-            {messages.map((msg) => {
+            {messages.map((msg, idx) => {
               const isAI = msg.role === 'model';
               return (
                 <div
-                  key={msg.id}
+                  key={`${msg.id || 'msg'}-${idx}`}
                   className={`flex gap-3 ${isAI ? 'justify-start' : 'justify-end'}`}
                 >
                   {isAI && (

@@ -1220,7 +1220,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({ shipment: rawShipment, match
 
             return (
               <button
-                key={station.id}
+                key={`${station.id || station.stageNumber}-${index}`}
                 type="button"
                 onClick={() => {
                   handleSelectStation(station, index, 7);

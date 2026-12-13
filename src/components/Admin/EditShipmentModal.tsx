@@ -91,7 +91,11 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
   const [copiedTracking, setCopiedTracking] = useState(false);
 
   useEffect(() => {
-    if (shipment) {
+    setActiveTab('basic');
+  }, [shipment?.id]);
+
+  useEffect(() => {
+    if (shipment && !isLoading) {
       setTrackingNumber(shipment.trackingNumber || '');
       setCustomerName(shipment.customerName || '');
       setPhone(shipment.phone || '');
@@ -118,13 +122,11 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
       setStatus(shipment.status || 'current');
       setControlMode(shipment.controlMode || 'automatic');
       
-      // Date formatting for datetime-local or date input
       const est = shipment.estimatedDelivery ? shipment.estimatedDelivery.slice(0, 10) : '';
       setEstimatedDelivery(est);
       const created = shipment.createdAt ? shipment.createdAt.slice(0, 10) : '';
       setCreatedAtDate(created);
 
-      // Financials
       setOriginalOrderPrice(shipment.originalOrderPrice ?? '');
       setCommissionAmount(shipment.commissionAmount ?? '');
       setShippingCostAmount(shipment.shippingCostAmount ?? '');
@@ -136,9 +138,8 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
       setNotes(shipment.notes || '');
       setSilentNotifications(Boolean(shipment.silentNotifications));
       setErrorMessage(null);
-      setActiveTab('basic');
     }
-  }, [shipment]);
+  }, [shipment, shipment?.updatedAt]);
 
   if (!isOpen || !shipment) return null;
 
@@ -340,6 +341,18 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
         remainingAmount: computedRemaining > 0 ? computedRemaining : undefined,
 
         additionalCustomers: validAdditionalCustomers,
+        primaryOrderOverride: syncStageToAllCustomers
+          ? undefined
+          : shipment.primaryOrderOverride
+          ? {
+              ...shipment.primaryOrderOverride,
+              customerName: customerName.trim(),
+              customerPhone: phone.trim(),
+              orderNumber:
+                customerOrderNumber.trim() || shipment.primaryOrderOverride.orderNumber,
+              updatedAt: nowIso,
+            }
+          : undefined,
         notes: notes.trim(),
         silentNotifications,
       };

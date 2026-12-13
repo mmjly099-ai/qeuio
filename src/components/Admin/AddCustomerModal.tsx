@@ -279,8 +279,8 @@ export const AddCustomerModal: React.FC<AddCustomerModalProps> = ({
                 className="w-full h-10 px-3 rounded-xl bg-white border border-slate-300 text-xs font-bold text-[#1A3668] cursor-pointer"
               >
                 <option value="">-- حفظ في دليل العملاء فقط دون ربطه بشحنة الآن --</option>
-                {activeShipments.map((s) => (
-                  <option key={s.id} value={s.id}>
+                {activeShipments.map((s, sIdx) => (
+                  <option key={`add-cust-ship-${s.id || 'ship'}-${sIdx}`} value={s.id}>
                     📦 {s.trackingNumber} — {s.customerName} ({s.currentStage})
                   </option>
                 ))}

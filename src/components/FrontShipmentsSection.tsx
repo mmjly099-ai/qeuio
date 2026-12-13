@@ -265,13 +265,13 @@ export const FrontShipmentsSection: React.FC<FrontShipmentsSectionProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
-          {filteredList.map((item) => {
+          {filteredList.map((item, idx) => {
             const statusInfo = getStatusDetails(item.status);
             const source = item.shipmentSource || item.orderWebsite || 'متجر معتمد';
 
             return (
               <motion.div
-                key={item.id}
+                key={`front-ship-${item.id || item.trackingNumber || 'item'}-${idx}`}
                 onClick={() => onSelectShipment(item)}
                 whileTap={{ scale: 0.98 }}
                 className="group relative bg-[#F3F4F6] dark:bg-[#0B132B] hover:bg-white dark:hover:bg-[#152548] p-4 sm:p-5 rounded-2xl border border-slate-200/90 dark:border-slate-800 hover:border-[#C5A059] shadow-xs hover:shadow-md transition-all cursor-pointer touch-manipulation select-none space-y-3"

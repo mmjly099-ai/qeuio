@@ -84,9 +84,9 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                 </p>
               </div>
             ) : (
-              visibleNotifications.map((notif) => (
+              visibleNotifications.map((notif, idx) => (
                 <div
-                  key={notif.id}
+                  key={`${notif.id || 'notif'}-${idx}`}
                   onClick={() => onMarkAsRead(notif.id)}
                   className={`p-4 rounded-2xl border transition-all cursor-pointer flex items-start gap-3.5 ${
                     notif.isRead

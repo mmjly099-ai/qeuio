@@ -509,8 +509,8 @@ export const AddShipmentModal: React.FC<AddShipmentModalProps> = ({
                               className="flex-1 h-7 px-2 rounded-lg bg-[#F8FAFC] border border-slate-200 text-[11px] font-bold text-[#1A3668]"
                             >
                               <option value="">-- اضغط لاختيار عميل مسجل لتعبئة بياناته فوراً ⚡ --</option>
-                              {savedCustomers.map((sc) => (
-                                <option key={sc.id} value={sc.phone}>
+                              {savedCustomers.map((sc, scIdx) => (
+                                <option key={`sub-sc-opt-${sc.id || sc.phone}-${scIdx}`} value={sc.phone}>
                                   {sc.name} ({sc.phone}) {sc.address ? `• ${sc.address}` : ''}
                                 </option>
                               ))}

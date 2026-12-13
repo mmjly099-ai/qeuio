@@ -853,15 +853,19 @@ ${
       }
 
       const mergedMap = new Map<string, any>();
+      const getOrderMergeKey = (s: any): string =>
+        `${s.id}::${s.orderId || s.orders?.[0]?.orderId || s.customerOrderNumber || 'primary'}`;
+
       const localList = Array.isArray(localResult.shipments) ? localResult.shipments : [];
       for (const s of localList) {
-        if (s?.id) mergedMap.set(s.id, stripInternalCustomerFields(s));
+        if (s?.id) mergedMap.set(getOrderMergeKey(s), stripInternalCustomerFields(s));
       }
       for (const cs of cloudPhone.shipments) {
         if (!cs?.id) continue;
-        const prev = mergedMap.get(cs.id);
+        const mergeKey = getOrderMergeKey(cs);
+        const prev = mergedMap.get(mergeKey);
         if (!prev || isCandidateShipmentFresher(cs, prev, true)) {
-          mergedMap.set(cs.id, stripInternalCustomerFields(cs));
+          mergedMap.set(mergeKey, stripInternalCustomerFields(cs));
         }
       }
 
@@ -1038,6 +1042,21 @@ ${
   });
 
   app.put('/api/shipments/:id', requireAdminAuth, (req, res) => {
+    const existing = db.getShipmentById(req.params.id);
+    if (
+      existing &&
+      typeof req.body?.expectedVersion === 'number' &&
+      !req.body?.forceOverwrite &&
+      typeof existing.version === 'number' &&
+      req.body.expectedVersion !== existing.version
+    ) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        serverVersion: existing.version,
+        error: 'تعارض إصدار على الخادم: تم تعديل الشحنة من جهاز أو جلسة أخرى. يرجى تحديث البيانات أولاً.',
+      });
+    }
     const updated = db.updateShipment(req.params.id, req.body);
     if (!updated) {
       return res.status(404).json({ error: 'الشحنة غير موجودة للتحديث' });
@@ -1077,6 +1096,22 @@ ${
       return res.status(400).json({ success: false, error: 'رقم المرحلة المستهدفة غير صالح (يجب أن يكون من 1 إلى 8)' });
     }
 
+    const existingBeforeBulk = db.getShipmentById(id);
+    if (
+      existingBeforeBulk &&
+      typeof req.body?.expectedVersion === 'number' &&
+      !force &&
+      typeof existingBeforeBulk.version === 'number' &&
+      req.body.expectedVersion !== existingBeforeBulk.version
+    ) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        serverVersion: existingBeforeBulk.version,
+        error: 'تعارض إصدار على الخادم: تم تحديث الشحنة من جلسة أخرى. يرجى تحديث البيانات والمحاولة مرة أخرى.',
+      });
+    }
+
     const result = await db.advanceConsolidatedMasterStage(id, {
       mode: 'bulk',
       targetStageNumber,
@@ -1109,6 +1144,7 @@ ${
       customNote,
       customNotes,
       silent,
+      expectedVersion,
     } = req.body || {};
 
     if (mode === 'bulk' || (mode !== undefined && mode !== 'individual')) {
@@ -1129,6 +1165,21 @@ ${
       return res.status(400).json({
         success: false,
         error: 'رقم المرحلة المستهدفة مطلوب (رقم صحيح بين 1 و 8)',
+      });
+    }
+
+    const existingBeforeInd = db.getShipmentById(id);
+    if (
+      existingBeforeInd &&
+      typeof expectedVersion === 'number' &&
+      typeof existingBeforeInd.version === 'number' &&
+      expectedVersion !== existingBeforeInd.version
+    ) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        serverVersion: existingBeforeInd.version,
+        error: 'تعارض إصدار على الخادم: تم تحديث الشحنة من جلسة أخرى. يرجى تحديث البيانات والمحاولة مرة أخرى.',
       });
     }
 
@@ -1490,6 +1541,23 @@ ${
       return res.json(logs.filter((l) => l.targetId === targetId));
     }
     res.json(logs);
+  });
+
+  app.post('/api/audit-logs', requireAdminAuth, (req, res) => {
+    const { action, targetType, targetId, performedBy, details } = req.body || {};
+    if (!action || !targetId) {
+      return res.status(400).json({ success: false, error: 'بيانات سجل التدقيق غير مكتملة' });
+    }
+    const safeTargetType =
+      targetType === 'customer' || targetType === 'settings' ? targetType : 'shipment';
+    const created = db.addAuditLog(
+      String(action).slice(0, 100),
+      safeTargetType,
+      String(targetId).slice(0, 128),
+      String(performedBy || 'مدير النظام').slice(0, 100),
+      String(details || '').slice(0, 1000)
+    );
+    res.status(201).json(created);
   });
 
   // ==========================================

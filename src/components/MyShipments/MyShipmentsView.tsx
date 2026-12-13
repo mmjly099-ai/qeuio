@@ -252,9 +252,20 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
   const resolvedShipments = useMemo(() => {
     const unique = deduplicateCustomerShipmentsByTracking(shipments, verifiedPhone);
     return unique.map((s) => {
-      const matchedCust = isPhoneMatching(s.phone, verifiedPhone)
-        ? undefined
-        : s.additionalCustomers?.find((c) => isPhoneMatching(c.phone, verifiedPhone));
+      const targetOrderId = s.orderId || s.orders?.[0]?.orderId;
+      const matchingSubs = (s.additionalCustomers || []).filter((c) =>
+        isPhoneMatching(c.phone, verifiedPhone)
+      );
+      let matchedCust = targetOrderId
+        ? matchingSubs.find(
+            (c) =>
+              c.orderId === targetOrderId ||
+              c.customerOrderNumber === s.customerOrderNumber
+          )
+        : undefined;
+      if (!matchedCust && !isPhoneMatching(s.phone, verifiedPhone)) {
+        matchedCust = matchingSubs[0];
+      }
       const effectiveShipment = matchedCust ? resolveEffectiveShipmentForCustomer(s, matchedCust) : s;
       return { raw: s, matchedCust, effectiveShipment };
     });
@@ -727,7 +738,7 @@ export const MyShipmentsView: React.FC<MyShipmentsViewProps> = ({
 
               return (
                 <motion.div
-                  key={`my-ship-${s.id}-${idx}`}
+                  key={`my-ship-${s.id}-${eff.orderId || eff.customerOrderNumber || idx}`}
                   layout
                   initial={{ opacity: 0, y: 15 }}
                   animate={{ opacity: 1, y: 0 }}

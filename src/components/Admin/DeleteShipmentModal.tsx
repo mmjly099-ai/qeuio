@@ -209,9 +209,9 @@ export const DeleteShipmentModal: React.FC<DeleteShipmentModalProps> = ({
                   </span>
                 </div>
                 <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
-                  {targets.map((s) => (
+                  {targets.map((s, sIdx) => (
                     <div
-                      key={s.id}
+                      key={`del-ship-${s.id || 'ship'}-${sIdx}`}
                       className="p-2 rounded-xl bg-slate-50 dark:bg-[#0B132B] flex items-center justify-between text-[11px] border border-slate-200 dark:border-slate-800"
                     >
                       <div className="flex items-center gap-2">

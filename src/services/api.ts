@@ -69,6 +69,7 @@ import {
   sanitizeShipmentForCustomer,
   filterNotificationsForCustomer,
   ensureConsolidatedOrders,
+  computeConsolidatedSyncStatus,
   updateIndividualOrderStage,
   arePhonesMatching,
   ManualStageUpdateOptions,
@@ -497,6 +498,25 @@ function formatCloudError(reason: unknown): string {
   return 'تعذر رفع التحديث إلى السحابة حالياً — سيتم إعادة المحاولة تلقائياً.';
 }
 
+function persistAuditLogRecord(
+  action: string,
+  targetType: 'shipment' | 'customer' | 'settings',
+  targetId: string,
+  performedBy: string,
+  details: string
+): void {
+  LocalStore.addAuditLog(action, targetType, targetId, performedBy, details);
+  if (getAdminToken()) {
+    fetch('/api/audit-logs', {
+      method: 'POST',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ action, targetType, targetId, performedBy, details }),
+    }).catch((err) => {
+      recordMutationFailure('auditLog.persistServer', err, { targetId });
+    });
+  }
+}
+
 async function syncShipmentWithServerAndCloud(
   updated: Shipment,
   options?: {
@@ -541,13 +561,16 @@ async function syncShipmentWithServerAndCloud(
     error: null,
   });
 
-  // PostgreSQL remains active & un-frozen as backup/comparison reference in parallel,
-  // while Cloud Firestore Enterprise is authoritative for operational save state.
+  // Express/Vercel server route + Cloud Firestore transaction in parallel
   const [putRes, cloudRes] = await Promise.allSettled([
     fetch(`/api/shipments/${encodeURIComponent(updated.id)}`, {
       method: 'PUT',
       headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payloadForWrite),
+      body: JSON.stringify({
+        ...payloadForWrite,
+        expectedVersion: baseVersion,
+        forceOverwrite: Boolean(options?.forceOverwrite),
+      }),
     }),
     FirebaseStore.saveShipmentWithStatus(payloadForWrite, {
       allShipments: allLocal,
@@ -565,6 +588,25 @@ async function syncShipmentWithServerAndCloud(
     recordMutationFailure('serverBackup.putShipment', putRes.reason, { targetId: updated.id });
   }
 
+  let serverConflictErr: string | null = null;
+  let serverSavedVersion: { version?: number; syncVersion?: number } | null = null;
+  if (putRes.status === 'fulfilled') {
+    if (putRes.value.status === 409) {
+      const conflictBody = await putRes.value.json().catch(() => null);
+      serverConflictErr =
+        conflictBody?.error ||
+        'تعارض إصدار على الخادم: تم تعديل الشحنة من جلسة أخرى. يرجى تحديث البيانات والمحاولة مرة أخرى.';
+    } else if (putRes.value.ok) {
+      const serverBody = await putRes.value.json().catch(() => null);
+      if (serverBody && typeof serverBody.version === 'number') {
+        serverSavedVersion = {
+          version: serverBody.version,
+          syncVersion: serverBody.syncVersion ?? serverBody.version,
+        };
+      }
+    }
+  }
+
   let confirmedCloud = false;
   let finalShipment: Shipment = { ...payloadForWrite };
 
@@ -572,8 +614,8 @@ async function syncShipmentWithServerAndCloud(
     const cr = cloudRes.value;
     finalShipment = {
       ...finalShipment,
-      version: cr.version,
-      syncVersion: cr.syncVersion,
+      version: cr.state === 'local_only' && serverSavedVersion?.version ? serverSavedVersion.version : cr.version,
+      syncVersion: cr.state === 'local_only' && serverSavedVersion?.syncVersion ? serverSavedVersion.syncVersion : cr.syncVersion,
       operationId: cr.operationId,
       lastSyncOpId: cr.operationId,
       actorId: cr.actorId,
@@ -582,12 +624,28 @@ async function syncShipmentWithServerAndCloud(
       lastSyncError: cr.error || null,
     };
 
-    if (shouldDispatchCustomerNotifications(cr)) {
+    if (serverConflictErr && cr.state === 'local_only') {
+      finalShipment = {
+        ...finalShipment,
+        cloudSyncState: 'conflict',
+        operationStatus: 'conflict',
+        lastSyncError: serverConflictErr,
+      };
+      setShipmentSyncRecord(updated.id, 'conflict', {
+        syncVersion: baseVersion,
+        lastSyncOpId: operationId,
+        actorId,
+        operationStatus: 'conflict',
+        verifiedReadBack: false,
+        publicLookupVerified: false,
+        error: serverConflictErr,
+      });
+    } else if (shouldDispatchCustomerNotifications(cr)) {
       confirmedCloud = true;
       clearPendingCloudShipment(updated.id);
       lastCloudSyncErrorMessage = null;
       setShipmentSyncRecord(updated.id, cr.state, {
-        syncVersion: cr.syncVersion,
+        syncVersion: finalShipment.syncVersion,
         lastSyncOpId: cr.operationId,
         actorId: cr.actorId,
         operationStatus: 'saved',
@@ -596,7 +654,7 @@ async function syncShipmentWithServerAndCloud(
         error: null,
       });
 
-      // Notify customers & run side effects ONLY after confirmed Firestore save.
+      // Notify customers & run side effects ONLY after confirmed save.
       if (options?.pendingNotifications && options.pendingNotifications.length > 0) {
         for (const notif of options.pendingNotifications) {
           LocalStore.saveNotification({
@@ -646,7 +704,7 @@ async function syncShipmentWithServerAndCloud(
       markPendingCloudShipment(updated.id);
       const localErr = cr.error || 'جلسة Google الإدارية غير مربوطة — محفوظ محلياً مؤقتاً.';
       setShipmentSyncRecord(updated.id, 'local_only', {
-        syncVersion: cr.syncVersion,
+        syncVersion: finalShipment.syncVersion,
         lastSyncOpId: cr.operationId,
         actorId: cr.actorId,
         operationStatus: 'failed',
@@ -654,6 +712,16 @@ async function syncShipmentWithServerAndCloud(
         publicLookupVerified: false,
         error: localErr,
       });
+      if (
+        putRes.status === 'fulfilled' &&
+        putRes.value.ok &&
+        !hasVerifiedFirebaseAdminAuth() &&
+        options?.onConfirmed
+      ) {
+        await Promise.resolve(options.onConfirmed()).catch((err) => {
+          recordMutationFailure('syncShipment.serverConfirmedCallback', err, { targetId: updated.id });
+        });
+      }
     } else {
       markPendingCloudShipment(updated.id);
       const errMsg = cr.error || 'تعذر تأكيد النشر السحابي للشحنة في Firestore.';
@@ -700,7 +768,7 @@ async function syncShipmentWithServerAndCloud(
     LocalStore.saveShipment(finalShipment);
   }
 
-  // Handle secondary server 404 upsert silently-logged (PostgreSQL remains un-frozen backup)
+  // Handle secondary server 404 upsert (cold-start server recovery)
   if (putRes.status === 'fulfilled' && putRes.value.status === 404 && updated.trackingNumber) {
     try {
       const postRes = await fetch('/api/shipments', {
@@ -1015,8 +1083,12 @@ export const TrackingAPI = {
 
     const buildMatchedInfoForShipment = (
       s: Shipment,
-      rawPhone: string
+      rawPhone: string,
+      preferredOrderOrTracking?: string,
+      preferredCustomerId?: string
     ): ShipmentCustomer | undefined => {
+      const candidates: ShipmentCustomer[] = [];
+
       if (isPhoneMatching(s.phone, rawPhone)) {
         const pOverride = s.primaryOrderOverride?.isExceptionalOverride ? s.primaryOrderOverride : undefined;
         const pStatus: ShipmentStatus = pOverride?.status || s.status;
@@ -1028,7 +1100,7 @@ export const TrackingAPI = {
         const elsewhere = Boolean(
           trimmed && DEFAULT_STAGE_CONFIG.some((c) => c.stageName === trimmed && c.stageNumber !== stgNum)
         );
-        return {
+        candidates.push({
           id: s.customerId || 'primary',
           orderId: pOverride?.orderId || s.orderId || `ord-${s.id}-primary`,
           name: s.customerName,
@@ -1062,11 +1134,11 @@ export const TrackingAPI = {
                 differsFromMasterStage: pOverride.differsFromMasterStage,
               }
             : {}),
-        };
+        });
       }
       if (s.additionalCustomers && s.additionalCustomers.length > 0) {
-        const found = s.additionalCustomers.find((c) => isPhoneMatching(c.phone, rawPhone));
-        if (found) {
+        const subMatches = s.additionalCustomers.filter((c) => isPhoneMatching(c.phone, rawPhone));
+        for (const found of subMatches) {
           const rawStageNum = Math.max(1, Math.min(8, Number(found.currentStageNumber || s.currentStageNumber || 1)));
           const rawCustStatus = found.status;
           const isCustDelivered = Boolean(
@@ -1093,7 +1165,7 @@ export const TrackingAPI = {
                 (cfg) => cfg.stageName === trimmedStage && cfg.stageNumber !== custStageNum
               )
           );
-          return {
+          candidates.push({
             ...found,
             orderId: found.orderId || `ord-${s.id}-${found.id}`,
             notes: undefined,
@@ -1106,10 +1178,24 @@ export const TrackingAPI = {
               : stageCfg?.stageName || s.currentStage,
             status: custStatus,
             isDelivered: isCustDelivered,
-          };
+          });
         }
       }
-      return undefined;
+      if (candidates.length === 0) return undefined;
+      if (preferredCustomerId) {
+        const byCustId = candidates.find((c) => c.id === preferredCustomerId);
+        if (byCustId) return byCustId;
+      }
+      if (preferredOrderOrTracking) {
+        const byOrd = candidates.find(
+          (c) =>
+            c.orderId === preferredOrderOrTracking ||
+            c.customerOrderNumber === preferredOrderOrTracking ||
+            (c.customerOrderNumber && isTrackingMatching(c.customerOrderNumber, preferredOrderOrTracking))
+        );
+        if (byOrd) return byOrd;
+      }
+      return candidates[0];
     };
 
     // 1. Query Central Server API AND Cloud Firestore concurrently for lowest latency & freshest data
@@ -1161,8 +1247,10 @@ export const TrackingAPI = {
             const s: Shipment = data.shipment;
             const resolvedMatched =
               data.matchedCustomer ||
-              buildMatchedInfoForShipment(s, phone) ||
-              (!isPhoneRequired ? buildMatchedInfoForShipment(s, s.phone) : undefined);
+              buildMatchedInfoForShipment(s, phone, options?.orderId || trackingNumber, options?.customerId) ||
+              (!isPhoneRequired
+                ? buildMatchedInfoForShipment(s, s.phone, options?.orderId || trackingNumber, options?.customerId)
+                : undefined);
             serverResult = {
               ...data,
               statusCode: 200,
@@ -1296,8 +1384,10 @@ export const TrackingAPI = {
     }
 
     const matchedCustomerInfo =
-      buildMatchedInfoForShipment(localMatch, phone) ||
-      (!isPhoneRequired ? buildMatchedInfoForShipment(localMatch, localMatch.phone) : undefined);
+      buildMatchedInfoForShipment(localMatch, phone, options?.orderId || trackingNumber, options?.customerId) ||
+      (!isPhoneRequired
+        ? buildMatchedInfoForShipment(localMatch, localMatch.phone, options?.orderId || trackingNumber, options?.customerId)
+        : undefined);
 
     if (!matchedCustomerInfo) {
       return {
@@ -1311,9 +1401,11 @@ export const TrackingAPI = {
     const matchedOrder =
       shipmentOrders.find(
         (o) =>
-          o.customerId === matchedCustomerInfo.id ||
-          isPhoneMatching(o.customerPhone, matchedCustomerInfo.phone)
-      ) || shipmentOrders[0];
+          (matchedCustomerInfo.orderId && o.orderId === matchedCustomerInfo.orderId) ||
+          o.customerId === matchedCustomerInfo.id
+      ) ||
+      shipmentOrders.find((o) => isPhoneMatching(o.customerPhone, matchedCustomerInfo.phone)) ||
+      shipmentOrders[0];
 
     // Enforce cross-customer orderId / customerId check offline too
     if (
@@ -1538,41 +1630,64 @@ export const TrackingAPI = {
 
     const localSanitized: Shipment[] = [];
     for (const s of allShipments) {
-      const isPrimaryMatch = isPhoneMatching(s.phone, phone);
-      const subMatch = s.additionalCustomers?.find((c) => isPhoneMatching(c.phone, phone));
-      if (!isPrimaryMatch && !subMatch) continue;
-
       const orders = ensureConsolidatedOrders(s, settings);
-      const matchedOrder = orders.find(
-        (o) =>
-          (isPrimaryMatch && o.isPrimary) ||
-          (subMatch && (o.customerId === subMatch.id || isPhoneMatching(o.customerPhone, subMatch.phone))) ||
-          isPhoneMatching(o.customerPhone, phone)
-      );
+      const isPrimaryMatch = isPhoneMatching(s.phone, phone);
+      const matchingSubs = (s.additionalCustomers || []).filter((c) => isPhoneMatching(c.phone, phone));
+      if (!isPrimaryMatch && matchingSubs.length === 0) continue;
 
-      if (
-        options?.orderId &&
-        matchedOrder &&
-        options.orderId !== matchedOrder.orderId &&
-        options.orderId !== matchedOrder.id &&
-        options.orderId !== matchedOrder.orderNumber
-      ) {
-        continue;
+      const entries: Array<{ sub: ShipmentCustomer | null; order: ShipmentOrder | null }> = [];
+      if (isPrimaryMatch) {
+        const primaryOrd =
+          orders.find((o) => o.isPrimary) ||
+          orders.find((o) => isPhoneMatching(o.customerPhone, s.phone)) ||
+          null;
+        entries.push({ sub: null, order: primaryOrd });
+      }
+      for (const sub of matchingSubs) {
+        const subOrd =
+          orders.find(
+            (o) =>
+              o.customerId === sub.id ||
+              (sub.orderId && o.orderId === sub.orderId) ||
+              (sub.customerOrderNumber && o.orderNumber === sub.customerOrderNumber)
+          ) ||
+          orders.find((o) => !o.isPrimary && isPhoneMatching(o.customerPhone, sub.phone)) ||
+          null;
+        entries.push({ sub, order: subOrd });
       }
 
-      localSanitized.push(sanitizeShipmentForCustomer(s, subMatch || null, matchedOrder || null));
+      for (const { sub, order } of entries) {
+        if (
+          options?.orderId &&
+          order &&
+          options.orderId !== order.orderId &&
+          options.orderId !== order.id &&
+          options.orderId !== order.orderNumber
+        ) {
+          continue;
+        }
+        const scoped = sanitizeShipmentForCustomer(s, sub, order);
+        if (order?.orderId && !scoped.orderId) {
+          scoped.orderId = order.orderId;
+        }
+        localSanitized.push(scoped);
+      }
     }
 
     const mergedById = new Map<string, Shipment>();
+    const getMergeKey = (s: Shipment): string =>
+      `${s.id}::${s.orderId || s.orders?.[0]?.orderId || s.customerOrderNumber || 'primary'}`;
+
     const addCandidate = (s: Shipment) => {
       if (!s || !s.id) return;
-      const prev = mergedById.get(s.id);
+      const key = getMergeKey(s);
+      const prev = mergedById.get(key);
       if (!prev) {
-        mergedById.set(s.id, s);
+        mergedById.set(key, s);
       } else {
         const prevTs = new Date(prev.updatedAt || prev.createdAt || 0).getTime();
         const nextTs = new Date(s.updatedAt || s.createdAt || 0).getTime();
-        if (nextTs >= prevTs) mergedById.set(s.id, s);
+        if (nextTs >= prevTs) mergedById.set(key, s);
       }
     };
 
@@ -2457,6 +2572,14 @@ export const TrackingAPI = {
       }
     }
 
+    const recomputedOrders = ensureConsolidatedOrders(updated, LocalStore.getSettings() || undefined);
+    updated.orders = recomputedOrders;
+    updated.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      updated.currentStageNumber,
+      recomputedOrders,
+      updated.status
+    );
+
     if (idx >= 0 && idx < shipments.length) {
       shipments[idx] = updated;
       LocalStore.saveShipments(shipments);
@@ -2467,7 +2590,7 @@ export const TrackingAPI = {
     return syncShipmentWithServerAndCloud(updated, {
       pendingNotifications,
       onConfirmed:
-        updated.status === 'completed' || updated.currentStageNumber === 8
+        updated.status === 'completed'
           ? async () => {
               await this.awardDeliveryPointsIfEligible(updated).catch((err) => {
                 recordMutationFailure('updateShipment.awardDeliveryPoints', err, { targetId: id });
@@ -2560,6 +2683,7 @@ export const TrackingAPI = {
   ): Promise<{
     success: boolean;
     mode?: 'bulk';
+    conflict?: boolean;
     shipment?: Shipment;
     affectedOrdersCount?: number;
     ordersUpdatedCount?: number;
@@ -2569,32 +2693,111 @@ export const TrackingAPI = {
     error?: string;
   }> {
     await this.ensureServerAdminSession();
+    const localSnapshot = LocalStore.getShipments().find((s) => s.id === shipmentId);
+    const expectedVersion =
+      typeof localSnapshot?.version === 'number' ? localSnapshot.version : undefined;
+
     try {
-      const res = await fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/advance-master`, {
-        method: 'POST',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ ...options, mode: 'bulk' }),
-      });
-      const data = await res.json();
+      const postAdvance = async () =>
+        fetch(`/api/shipments/${encodeURIComponent(shipmentId)}/advance-master`, {
+          method: 'POST',
+          headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ ...options, mode: 'bulk', expectedVersion }),
+        });
+
+      let res = await postAdvance();
+
+      // Vercel cold-start recovery: if server memory does not have the shipment (404), rehydrate it from local/Firestore and retry once
+      if (res.status === 404) {
+        const resolved = await resolveShipmentById(shipmentId);
+        if (resolved?.shipment?.trackingNumber) {
+          await fetch('/api/shipments', {
+            method: 'POST',
+            headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(resolved.shipment),
+          }).catch(() => null);
+          res = await postAdvance();
+        }
+      }
+
+      const data = await res.json().catch(() => null);
+      if (res.status === 409) {
+        return {
+          success: false,
+          conflict: true,
+          error: data?.error || 'تعارض إصدار: تم تحديث الشحنة من جلسة أخرى. يرجى تحديث البيانات.',
+        };
+      }
       if (!res.ok || !data?.success) {
         return { success: false, error: data?.error || 'فشل تحديث الشحنة المجمعة' };
       }
-      if (data.shipment) {
-        const list = LocalStore.getShipments();
-        LocalStore.saveShipments(list.map((s) => (s.id === shipmentId ? data.shipment : s)));
-        FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-          recordMutationFailure('serverSync.saveShipment', err, { targetId: data.shipment?.id });
+
+      let finalShipment: Shipment | undefined = data.shipment;
+      if (finalShipment) {
+        if (Array.isArray(data.events)) {
+          data.events.forEach((evt: ShipmentEvent) => {
+            if (!evt.isPrivateAdmin && !isPrivacyLeakingAlert(evt)) {
+              LocalStore.saveEvent(evt);
+            }
+          });
+        }
+        const preMutationShipments = LocalStore.getShipments();
+        const cloudSave = await FirebaseStore.saveShipmentWithStatus(finalShipment, {
+          allShipments: preMutationShipments.map((s) =>
+            s.id === shipmentId ? finalShipment! : s
+          ),
+          events: LocalStore.getEvents(shipmentId),
+          notifications: LocalStore.getNotifications(),
+          settings: LocalStore.getSettings(),
+          expectedVersion:
+            typeof localSnapshot?.version === 'number' ? localSnapshot.version : undefined,
+        }).catch((err) => {
+          recordMutationFailure('serverSync.saveShipment', err, { targetId: shipmentId });
+          return null;
         });
-        if (data.shipment.status === 'completed') {
-          this.awardDeliveryPointsIfEligible(data.shipment).catch((err) => {
-            recordMutationFailure('serverSync.awardDeliveryPoints', err, { targetId: data.shipment?.id });
+
+        if (cloudSave) {
+          if ((cloudSave.conflict || cloudSave.state === 'failed') && hasVerifiedFirebaseAdminAuth()) {
+            // Rollback server/local state or notify caller honestly instead of fake success
+            return {
+              success: false,
+              conflict: cloudSave.conflict,
+              error: cloudSave.error || 'تعذر حفظ التحديث الموحد في قاعدة البيانات السحابية.',
+            };
+          }
+          finalShipment = {
+            ...finalShipment,
+            version: cloudSave.state === 'local_only' ? finalShipment.version : cloudSave.version,
+            syncVersion:
+              cloudSave.state === 'local_only' ? finalShipment.syncVersion : cloudSave.syncVersion,
+            cloudSyncState: cloudSave.state,
+            operationStatus: cloudSave.operationStatus,
+            lastSyncError: cloudSave.error || null,
+          };
+        }
+
+        const list = LocalStore.getShipments();
+        const exists = list.some((s) => s.id === shipmentId);
+        LocalStore.saveShipments(
+          exists ? list.map((s) => (s.id === shipmentId ? finalShipment! : s)) : [finalShipment, ...list]
+        );
+        if (finalShipment.status === 'completed') {
+          await this.awardDeliveryPointsIfEligible(finalShipment).catch((err) => {
+            recordMutationFailure('serverSync.awardDeliveryPoints', err, { targetId: finalShipment?.id });
           });
         }
       }
       if (Array.isArray(data.notifications)) {
         data.notifications.forEach((n: ShipmentNotification) => LocalStore.saveNotification(n));
       }
-      return data;
+      persistAuditLogRecord(
+        'consolidated_master_updated',
+        'shipment',
+        shipmentId,
+        options.adminName || 'مدير النظام',
+        `تحديث موحد للشحنة المجمعة إلى المرحلة #${options.targetStageNumber}`
+      );
+      return { ...data, shipment: finalShipment };
     } catch (err: any) {
       return { success: false, error: err?.message || 'تعذر الاتصال بالخادم لتحديث الشحنة المجمعة' };
     }
@@ -2622,6 +2825,7 @@ export const TrackingAPI = {
   ): Promise<{
     success: boolean;
     mode?: 'individual';
+    conflict?: boolean;
     shipment?: Shipment;
     updatedOrder?: ShipmentOrder;
     affectedOrdersCount?: number;
@@ -2640,19 +2844,48 @@ export const TrackingAPI = {
     }
 
     await this.ensureServerAdminSession();
+    const localSnapshot = LocalStore.getShipments().find((s) => s.id === shipmentId);
+    const expectedVersion =
+      typeof localSnapshot?.version === 'number' ? localSnapshot.version : undefined;
+
     try {
-      const res = await fetch(
-        `/api/shipments/${encodeURIComponent(shipmentId)}/orders/${encodeURIComponent(targetOrderOrCustomerId)}/update-individual`,
-        {
-          method: 'POST',
-          headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            ...options,
-            mode: 'individual',
-          }),
+      const postIndividual = async () =>
+        fetch(
+          `/api/shipments/${encodeURIComponent(shipmentId)}/orders/${encodeURIComponent(targetOrderOrCustomerId)}/update-individual`,
+          {
+            method: 'POST',
+            headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              ...options,
+              mode: 'individual',
+              expectedVersion,
+            }),
+          }
+        );
+
+      let res = await postIndividual();
+
+      // Vercel cold-start recovery: rehydrate shipment onto server and retry once on 404
+      if (res.status === 404) {
+        const resolved = await resolveShipmentById(shipmentId);
+        if (resolved?.shipment?.trackingNumber) {
+          await fetch('/api/shipments', {
+            method: 'POST',
+            headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(resolved.shipment),
+          }).catch(() => null);
+          res = await postIndividual();
         }
-      );
+      }
+
       const data = await res.json().catch(() => null);
+      if (res.status === 409) {
+        return {
+          success: false,
+          conflict: true,
+          error: data?.error || 'تعارض إصدار: تم تحديث الشحنة من جلسة أخرى. يرجى تحديث البيانات.',
+        };
+      }
       if (!res.ok || !data?.success) {
         return {
           success: false,
@@ -2660,34 +2893,65 @@ export const TrackingAPI = {
         };
       }
 
-      if (data.shipment) {
-        const list = LocalStore.getShipments();
-        const exists = list.some((s) => s.id === shipmentId);
-        LocalStore.saveShipments(
-          exists
-            ? list.map((s) => (s.id === shipmentId ? data.shipment : s))
-            : [data.shipment, ...list]
-        );
-        FirebaseStore.saveShipmentWithStatus(data.shipment).catch((err) => {
-          recordMutationFailure('orderStage.saveShipment', err, { targetId: data.shipment?.id });
-        });
-        if (data.updatedOrder?.isDelivered && !data.updatedOrder?.isPrimary) {
-          this.awardDeliveryPointsIfEligible(data.shipment, data.updatedOrder.customerId).catch((err) => {
-            recordMutationFailure('orderStage.awardOrderPoints', err, { targetId: data.updatedOrder?.customerId });
-          });
-        } else if (data.updatedOrder?.isDelivered && data.updatedOrder?.isPrimary) {
-          this.awardDeliveryPointsIfEligible(data.shipment).catch((err) => {
-            recordMutationFailure('orderStage.awardDeliveryPoints', err, { targetId: data.shipment?.id });
-          });
-        }
-      }
-
+      let finalShipment: Shipment | undefined = data.shipment;
       if (Array.isArray(data.events)) {
         data.events.forEach((evt: ShipmentEvent) => {
           if (!evt.isPrivateAdmin && !isPrivacyLeakingAlert(evt)) {
             LocalStore.saveEvent(evt);
           }
         });
+      }
+
+      if (finalShipment) {
+        const preMutationShipments = LocalStore.getShipments();
+        const cloudSave = await FirebaseStore.saveShipmentWithStatus(finalShipment, {
+          allShipments: preMutationShipments.map((s) =>
+            s.id === shipmentId ? finalShipment! : s
+          ),
+          events: LocalStore.getEvents(shipmentId),
+          notifications: LocalStore.getNotifications(),
+          settings: LocalStore.getSettings(),
+          expectedVersion:
+            typeof localSnapshot?.version === 'number' ? localSnapshot.version : undefined,
+        }).catch((err) => {
+          recordMutationFailure('orderStage.saveShipment', err, { targetId: shipmentId });
+          return null;
+        });
+
+        if (cloudSave) {
+          if ((cloudSave.conflict || cloudSave.state === 'failed') && hasVerifiedFirebaseAdminAuth()) {
+            return {
+              success: false,
+              conflict: cloudSave.conflict,
+              error: cloudSave.error || 'تعذر تأكيد الحفظ السحابي للتحديث الفردي.',
+            };
+          }
+          finalShipment = {
+            ...finalShipment,
+            version: cloudSave.state === 'local_only' ? finalShipment.version : cloudSave.version,
+            syncVersion:
+              cloudSave.state === 'local_only' ? finalShipment.syncVersion : cloudSave.syncVersion,
+            cloudSyncState: cloudSave.state,
+            operationStatus: cloudSave.operationStatus,
+            lastSyncError: cloudSave.error || null,
+          };
+        }
+
+        const list = LocalStore.getShipments();
+        const exists = list.some((s) => s.id === shipmentId);
+        LocalStore.saveShipments(
+          exists
+            ? list.map((s) => (s.id === shipmentId ? finalShipment! : s))
+            : [finalShipment, ...list]
+        );
+        if (data.updatedOrder?.isDelivered === true) {
+          await this.awardDeliveryPointsIfEligible(
+            finalShipment,
+            data.updatedOrder.customerId || targetOrderOrCustomerId
+          ).catch((err) => {
+            recordMutationFailure('orderStage.awardOrderPoints', err, { targetId: data.updatedOrder?.customerId });
+          });
+        }
       }
 
       if (Array.isArray(data.notifications)) {
@@ -2698,7 +2962,15 @@ export const TrackingAPI = {
         });
       }
 
-      return data;
+      persistAuditLogRecord(
+        'individual_order_stage_updated',
+        'shipment',
+        shipmentId,
+        options.adminName || 'مدير النظام',
+        `تحديث فردي للطلب (${data.updatedOrder?.customerName || targetOrderOrCustomerId}) إلى المرحلة #${options.targetStageNumber}`
+      );
+
+      return { ...data, shipment: finalShipment };
     } catch {
       // Offline local fallback ONLY on network/transport failure
       const resolved = await resolveShipmentById(shipmentId);
@@ -2733,14 +3005,52 @@ export const TrackingAPI = {
           if (!e.isPrivateAdmin && !isPrivacyLeakingAlert(e)) LocalStore.saveEvent(e);
         });
       }
+      const pendingNotifs: ShipmentNotification[] = [];
       if (!options.silent && !notificationsDisabled && evalRes.notifications?.length) {
-        evalRes.notifications.forEach((n) => LocalStore.saveNotification(n));
+        evalRes.notifications.forEach((n) => {
+          if (!isForbiddenDelayNotification(n) && !isPrivacyLeakingAlert(n)) {
+            pendingNotifs.push(n);
+          }
+        });
       }
 
       LocalStore.saveShipments(
         shipments.map((s) => (s.id === shipmentId ? evalRes.updatedShipment : s))
       );
-      const synced = await syncShipmentWithServerAndCloud(evalRes.updatedShipment);
+      const synced = await syncShipmentWithServerAndCloud(evalRes.updatedShipment, {
+        pendingNotifications: pendingNotifs,
+        onConfirmed:
+          evalRes.updatedOrder.isDelivered === true
+            ? async () => {
+                await this.awardDeliveryPointsIfEligible(
+                  evalRes.updatedShipment,
+                  evalRes.updatedOrder!.customerId
+                ).catch((err) => {
+                  recordMutationFailure('orderStage.offlineAwardOrderPoints', err, {
+                    targetId: evalRes.updatedOrder?.customerId,
+                  });
+                });
+              }
+            : undefined,
+      });
+
+      if ((synced.cloudSyncState === 'conflict' || synced.cloudSyncState === 'failed') && hasVerifiedFirebaseAdminAuth()) {
+        LocalStore.saveShipments(shipments);
+        return {
+          success: false,
+          conflict: synced.cloudSyncState === 'conflict',
+          error: synced.lastSyncError || 'تعذر حفظ التحديث الفردي على السحابة.',
+        };
+      }
+
+      persistAuditLogRecord(
+        'individual_order_stage_updated',
+        'shipment',
+        shipmentId,
+        options.adminName || 'مدير النظام',
+        `تحديث فردي للطلب (${evalRes.updatedOrder.customerName || targetOrderOrCustomerId}) إلى المرحلة #${options.targetStageNumber}`
+      );
+
       return {
         success: true,
         mode: 'individual',
@@ -2983,12 +3293,29 @@ export const TrackingAPI = {
       return shipment;
     }
 
-    if (result.newEvent && !result.newEvent.isPrivateAdmin && !isPrivacyLeakingAlert(result.newEvent)) {
-      LocalStore.saveEvent(result.newEvent);
+    const allEvents: ShipmentEvent[] = result.events?.length
+      ? result.events
+      : result.newEvent
+      ? [result.newEvent]
+      : [];
+    for (const evt of allEvents) {
+      if (!evt.isPrivateAdmin && !isPrivacyLeakingAlert(evt)) {
+        LocalStore.saveEvent(evt);
+      }
     }
+
     const pendingNotifications: ShipmentNotification[] = [];
-    if (!options?.silent && !notificationsDisabled && result.newNotification && !isPrivacyLeakingAlert(result.newNotification)) {
-      pendingNotifications.push(result.newNotification);
+    if (!options?.silent && !notificationsDisabled) {
+      const allNotifs: ShipmentNotification[] = result.notifications?.length
+        ? result.notifications
+        : result.newNotification
+        ? [result.newNotification]
+        : [];
+      for (const notif of allNotifs) {
+        if (!isForbiddenDelayNotification(notif) && !isPrivacyLeakingAlert(notif)) {
+          pendingNotifications.push(notif);
+        }
+      }
     }
 
     let updatedShipment = result.updatedShipment;
@@ -2997,8 +3324,14 @@ export const TrackingAPI = {
     updatedShipment = await syncShipmentWithServerAndCloud(updatedShipment, {
       pendingNotifications,
       onConfirmed: async () => {
-        if (updatedShipment.status === 'completed') {
-          await this.awardDeliveryPointsIfEligible(updatedShipment).catch((err) => {
+        if (
+          updatedShipment.status === 'completed' ||
+          updatedShipment.primaryOrderOverride?.isDelivered === true
+        ) {
+          await this.awardDeliveryPointsIfEligible(
+            updatedShipment,
+            updatedShipment.customerId || 'primary'
+          ).catch((err) => {
             recordMutationFailure('updateSelectedCustomers.awardDeliveryPoints', err, {
               targetId: shipmentId,
             });
@@ -3007,7 +3340,7 @@ export const TrackingAPI = {
         for (const cid of targetCustomerIds) {
           if (cid === 'primary' || cid === shipment.customerId) continue;
           const sub = updatedShipment.additionalCustomers?.find((c) => c.id === cid);
-          if (sub?.isDelivered) {
+          if (sub?.isDelivered === true || sub?.status === 'completed') {
             await this.awardDeliveryPointsIfEligible(updatedShipment, cid).catch((err) => {
               recordMutationFailure('updateSelectedCustomers.awardSubPoints', err, {
                 targetId: `${shipmentId}:${cid}`,
@@ -3018,10 +3351,18 @@ export const TrackingAPI = {
       },
     });
 
+    if (
+      (updatedShipment.cloudSyncState === 'conflict' || updatedShipment.cloudSyncState === 'failed') &&
+      hasVerifiedFirebaseAdminAuth()
+    ) {
+      LocalStore.saveShipments(shipments);
+      throw new Error(updatedShipment.lastSyncError || 'تعذر تأكيد الحفظ في قاعدة البيانات السحابية.');
+    }
+
     const stageCfg =
       DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === targetStageNumber) ||
       DEFAULT_STAGE_CONFIG[0];
-    LocalStore.addAuditLog(
+    persistAuditLogRecord(
       'customer_stage_updated',
       'shipment',
       shipmentId,
@@ -3066,7 +3407,15 @@ export const TrackingAPI = {
 
     updatedShipment = await syncShipmentWithServerAndCloud(updatedShipment);
 
-    LocalStore.addAuditLog(
+    if (
+      (updatedShipment.cloudSyncState === 'conflict' || updatedShipment.cloudSyncState === 'failed') &&
+      hasVerifiedFirebaseAdminAuth()
+    ) {
+      LocalStore.saveShipments(shipments);
+      throw new Error(updatedShipment.lastSyncError || 'تعذر تأكيد إرجاع المرحلة في قاعدة البيانات السحابية.');
+    }
+
+    persistAuditLogRecord(
       'stage_reverted_silently',
       'shipment',
       shipmentId,
@@ -3152,7 +3501,7 @@ export const TrackingAPI = {
           isDelivered: nextDelivered,
           status: effectiveStatus,
           stages: nextStages,
-          notes: customNotes !== undefined ? customNotes : c.notes,
+          exceptionalNote: customNotes !== undefined ? customNotes : c.exceptionalNote,
           isStageCustomized: pinFromAutoSync ? true : c.isStageCustomized,
           excludeFromAutoSync: pinFromAutoSync ? true : c.excludeFromAutoSync,
           excludeReason: pinFromAutoSync
@@ -3184,21 +3533,40 @@ export const TrackingAPI = {
       additionalCustomers: updatedList,
       updatedAt: now,
     };
+    const recomputedOrders = ensureConsolidatedOrders(
+      updatedShipment,
+      LocalStore.getSettings() || undefined
+    );
+    updatedShipment.orders = recomputedOrders;
+    updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      updatedShipment.currentStageNumber,
+      recomputedOrders,
+      updatedShipment.status
+    );
 
     const updatedShipments = shipments.map((s) => (s.id === shipmentId ? updatedShipment : s));
     LocalStore.saveShipments(updatedShipments);
 
-    if (isCompleted) {
-      this.awardDeliveryPointsIfEligible(updatedShipment, customerId).catch((err) => {
-        recordMutationFailure('customerStage.awardDeliveryPoints', err, { targetId: customerId });
-      });
+    // Sync customer stage update to Firebase Firestore and server concurrently; award points ONLY after confirmed save
+    updatedShipment = await syncShipmentWithServerAndCloud(updatedShipment, {
+      onConfirmed: isCompleted
+        ? async () => {
+            await this.awardDeliveryPointsIfEligible(updatedShipment, customerId).catch((err) => {
+              recordMutationFailure('customerStage.awardDeliveryPoints', err, { targetId: customerId });
+            });
+          }
+        : undefined,
+    });
+
+    if (
+      (updatedShipment.cloudSyncState === 'conflict' || updatedShipment.cloudSyncState === 'failed') &&
+      hasVerifiedFirebaseAdminAuth()
+    ) {
+      LocalStore.saveShipments(shipments);
+      throw new Error(updatedShipment.lastSyncError || 'تعذر تأكيد تحديث مرحلة العميل على السحابة.');
     }
 
-    // Sync customer stage update to Firebase Firestore and server concurrently
-    updatedShipment = await syncShipmentWithServerAndCloud(updatedShipment);
-
-    // Record customer-specific update ONLY in admin audit log (never leak customer names onto shared events/notifications)
-    LocalStore.addAuditLog(
+    persistAuditLogRecord(
       'customer_stage_updated',
       'shipment',
       shipmentId,
@@ -3229,10 +3597,13 @@ export const TrackingAPI = {
       customerId === 'primary' ||
       (Boolean(shipment.customerId) && customerId === shipment.customerId);
     if (isPrimary) {
+      const effPrimaryStage = shipment.primaryOrderOverride?.isExceptionalOverride
+        ? shipment.primaryOrderOverride.currentStageNumber
+        : shipment.currentStageNumber || 1;
       return this.updateSelectedCustomersStage(
         shipmentId,
         ['primary'],
-        shipment.currentStageNumber || 1,
+        effPrimaryStage,
         {
           isDelivered: false,
           adminName,
@@ -3252,6 +3623,7 @@ export const TrackingAPI = {
       if (c.id === customerId) {
         const nextStatus: ShipmentStatus = isDelayed ? 'delayed' : 'current';
         const nextStageNum = c.currentStageNumber || shipment.currentStageNumber || 1;
+        const differsInStage = nextStageNum !== (shipment.currentStageNumber || 1);
         return {
           ...c,
           status: nextStatus,
@@ -3265,29 +3637,48 @@ export const TrackingAPI = {
             c.orderLocation || shipment.destination,
             false
           ),
-          excludeFromAutoSync: isDelayed ? true : c.excludeFromAutoSync,
-          isStageCustomized: isDelayed ? true : c.isStageCustomized,
-          excludeReason: isDelayed ? (delayReason || 'طرد متأخر') : (c.isStageCustomized ? c.excludeReason : undefined),
-          notes: delayReason || c.notes,
+          excludeFromAutoSync: isDelayed ? true : (differsInStage ? c.excludeFromAutoSync : false),
+          isStageCustomized: isDelayed ? true : (differsInStage ? c.isStageCustomized : false),
+          excludeReason: isDelayed
+            ? (delayReason || 'طرد متأخر')
+            : (differsInStage ? c.excludeReason : undefined),
+          exceptionalNote: delayReason !== undefined ? delayReason : c.exceptionalNote,
           updatedAt: now,
         };
       }
       return c;
     });
 
-    const updatedShipment: Shipment = {
+    let updatedShipment: Shipment = {
       ...shipment,
       additionalCustomers: updatedList,
       updatedAt: now,
     };
+    const recomputedOrders = ensureConsolidatedOrders(
+      updatedShipment,
+      LocalStore.getSettings() || undefined
+    );
+    updatedShipment.orders = recomputedOrders;
+    updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      updatedShipment.currentStageNumber,
+      recomputedOrders,
+      updatedShipment.status
+    );
 
     const updatedShipments = shipments.map((s) => (s.id === shipmentId ? updatedShipment : s));
     LocalStore.saveShipments(updatedShipments);
 
     const syncedShipment = await syncShipmentWithServerAndCloud(updatedShipment);
 
-    // Record customer delay toggle ONLY in admin audit log so co-customers never see another customer's name
-    LocalStore.addAuditLog(
+    if (
+      (syncedShipment.cloudSyncState === 'conflict' || syncedShipment.cloudSyncState === 'failed') &&
+      hasVerifiedFirebaseAdminAuth()
+    ) {
+      LocalStore.saveShipments(shipments);
+      throw new Error(syncedShipment.lastSyncError || 'تعذر تأكيد تحديث التأخير على السحابة.');
+    }
+
+    persistAuditLogRecord(
       isDelayed ? 'customer_delay_marked' : 'customer_delay_cleared',
       'shipment',
       shipmentId,
@@ -4663,16 +5054,26 @@ export const TrackingAPI = {
 
     interface Candidate {
       id?: string;
+      orderId?: string;
       name: string;
       phone: string;
       piecesCount?: number;
     }
     const candidates: Candidate[] = [];
 
-    const isOverallDelivered = shipment.status === 'completed' || shipment.currentStageNumber === 8;
-    if (isOverallDelivered && shipment.phone) {
+    // Strict delivery rule: ONLY actual delivery (status === 'completed' or explicit isDelivered === true) grants points — never Stage 8 'current'
+    const isMasterDelivered = shipment.status === 'completed';
+    const primaryOverride = shipment.primaryOrderOverride?.isExceptionalOverride
+      ? shipment.primaryOrderOverride
+      : undefined;
+    const isPrimaryDelivered = primaryOverride
+      ? Boolean(primaryOverride.isDelivered === true || primaryOverride.status === 'completed')
+      : isMasterDelivered;
+
+    if (isPrimaryDelivered && shipment.phone) {
       candidates.push({
-        id: shipment.customerId,
+        id: shipment.customerId || 'primary',
+        orderId: primaryOverride?.orderId || shipment.orderId || `ord-${shipment.id}-primary`,
         name: shipment.customerName || 'عميلة Darp',
         phone: shipment.phone,
         piecesCount: shipment.piecesCount,
@@ -4681,15 +5082,23 @@ export const TrackingAPI = {
 
     if (shipment.additionalCustomers && Array.isArray(shipment.additionalCustomers)) {
       for (const sub of shipment.additionalCustomers) {
-        if (sub.isDelivered || sub.currentStageNumber === 8 || sub.status === 'completed' || isOverallDelivered) {
-          if (sub.phone) {
-            candidates.push({
-              id: sub.id,
-              name: sub.name,
-              phone: sub.phone,
-              piecesCount: sub.itemsCount || shipment.piecesCount,
-            });
-          }
+        const excludedSub =
+          shouldSmartExcludeCustomer(sub).exclude ||
+          sub.status === 'delayed' ||
+          sub.status === 'paused';
+        const isSubDelivered = Boolean(
+          sub.isDelivered === true ||
+            sub.status === 'completed' ||
+            (isMasterDelivered && !excludedSub)
+        );
+        if (isSubDelivered && sub.phone) {
+          candidates.push({
+            id: sub.id,
+            orderId: sub.orderId || `ord-${shipment.id}-${sub.id}`,
+            name: sub.name,
+            phone: sub.phone,
+            piecesCount: sub.itemsCount || shipment.piecesCount,
+          });
         }
       }
     }
@@ -4697,7 +5106,7 @@ export const TrackingAPI = {
     const targetFilterClean = targetCustomerIdOrPhone ? cleanPhoneNumber(targetCustomerIdOrPhone) : '';
     const filteredCandidates = targetCustomerIdOrPhone
       ? candidates.filter((c) => {
-          if (c.id === targetCustomerIdOrPhone) return true;
+          if (c.id === targetCustomerIdOrPhone || c.orderId === targetCustomerIdOrPhone) return true;
           const cClean = cleanPhoneNumber(c.phone);
           if (targetFilterClean && cClean && (targetFilterClean === cClean || targetFilterClean.endsWith(cClean) || cClean.endsWith(targetFilterClean))) {
             return true;
@@ -4706,18 +5115,24 @@ export const TrackingAPI = {
         })
       : candidates;
 
-    const seenPhones = new Set<string>();
+    const seenOrderKeys = new Set<string>();
     const uniqueCandidates: Candidate[] = [];
     for (const cand of filteredCandidates) {
       const cClean = cleanPhoneNumber(cand.phone);
-      if (cClean && !seenPhones.has(cClean)) {
-        seenPhones.add(cClean);
+      const orderKey = `${cClean}::${cand.orderId || cand.id || 'primary'}`;
+      if (cClean && !seenOrderKeys.has(orderKey)) {
+        seenOrderKeys.add(orderKey);
         uniqueCandidates.push(cand);
       }
     }
 
     for (const cand of uniqueCandidates) {
-      const alreadyAwarded = isDeliveryRewardAlreadyAwarded(shipment.id, cand.phone || cand.id || '', ledger);
+      const alreadyAwarded = isDeliveryRewardAlreadyAwarded(
+        shipment.id,
+        cand.phone || cand.id || '',
+        ledger,
+        cand.orderId
+      );
       if (alreadyAwarded) {
         continue;
       }
@@ -4753,7 +5168,7 @@ export const TrackingAPI = {
       const breakdown = calculateDeliveryPointsBreakdown(shipment, customer, settings, cand.piecesCount);
 
       const entryId = `ledger-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-      const ledgerEntry: PointsLedgerEntry = {
+      const ledgerEntry: PointsLedgerEntry & { orderId?: string } = {
         id: entryId,
         customerId: customer.id,
         customerPhone: customer.phone,
@@ -4763,11 +5178,14 @@ export const TrackingAPI = {
         status: 'available',
         source: 'shipment',
         shipmentId: shipment.id,
+        ...(cand.orderId ? { orderId: cand.orderId } : {}),
         trackingNumber: shipment.trackingNumber,
         piecesCount: breakdown.piecesCount,
         pointsPerPiece: breakdown.pointsPerPiece,
         description: breakdown.calculationExplanation,
-        referenceId: `delivery-reward-${shipment.id}-${candClean.slice(-9)}`,
+        referenceId: cand.orderId
+          ? `delivery-reward-${shipment.id}-${cand.orderId}`
+          : `delivery-reward-${shipment.id}-${candClean.slice(-9)}`,
         basePoints: breakdown.basePoints,
         tierBonusPoints: breakdown.tierBonusPoints,
         tierAtTime: breakdown.tier.id,
@@ -4786,12 +5204,17 @@ export const TrackingAPI = {
         id: `notif-pts-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
         shipmentId: shipment.id,
         trackingNumber: shipment.trackingNumber,
+        targetCustomerId: cand.id,
+        orderId: cand.orderId,
+        targetCustomerPhone: cand.phone,
         title: '🎁 نقاط ولاء جديدة في TOP POINTS!',
         message: `مبروك! تم تسليم طلبك (${shipment.trackingNumber}) واحتساب ${breakdown.piecesCount} قطع برصيد +${breakdown.totalPoints} نقطة ولاء جديدة!`,
         type: 'delivery',
         createdAt: new Date().toISOString(),
         isRead: false,
-        notificationKey: `loyalty-${shipment.id}-${candClean.slice(-9)}`,
+        notificationKey: cand.orderId
+          ? `loyalty-${shipment.id}-${cand.orderId}`
+          : `loyalty-${shipment.id}-${candClean.slice(-9)}`,
       });
 
       // Referral Reward Check: Unlock if this is the customer's first delivered shipment

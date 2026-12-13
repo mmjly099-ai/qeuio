@@ -248,7 +248,8 @@ export function computeCustomerPointsFromLedger(
 export function isDeliveryRewardAlreadyAwarded(
   shipmentId: string,
   customerPhoneOrId: string,
-  ledgerEntries: PointsLedgerEntry[] = []
+  ledgerEntries: PointsLedgerEntry[] = [],
+  orderId?: string
 ): boolean {
   const cleanPhone = customerPhoneOrId.replace(/\D/g, '').slice(-9);
 
@@ -256,21 +257,50 @@ export function isDeliveryRewardAlreadyAwarded(
     if (entry.type !== 'delivery_reward') return false;
     if (entry.status === 'cancelled') return false;
 
-    // Check direct shipmentId match
-    if (entry.shipmentId === shipmentId) {
-      const entryClean = (entry.customerPhone || '').replace(/\D/g, '').slice(-9);
+    const entryOrderId = (entry as any).orderId as string | undefined;
+    if (orderId && entry.shipmentId === shipmentId) {
+      if (entryOrderId && entryOrderId !== orderId) {
+        return false;
+      }
       if (
-        entry.customerId === customerPhoneOrId ||
-        entry.customerPhone === customerPhoneOrId ||
-        (cleanPhone && entryClean && (cleanPhone === entryClean || cleanPhone.endsWith(entryClean) || entryClean.endsWith(cleanPhone)))
+        entryOrderId === orderId ||
+        entry.referenceId === `delivery-reward-${shipmentId}-${orderId}`
       ) {
         return true;
       }
     }
 
-    // Check referenceId idempotency key
-    if (entry.referenceId && (entry.referenceId === `delivery-reward-${shipmentId}` || entry.referenceId.startsWith(`delivery-reward-${shipmentId}`))) {
+    const entryClean = (entry.customerPhone || '').replace(/\D/g, '').slice(-9);
+    const customerMatches =
+      entry.customerId === customerPhoneOrId ||
+      entry.customerPhone === customerPhoneOrId ||
+      Boolean(
+        cleanPhone &&
+          entryClean &&
+          (cleanPhone === entryClean ||
+            cleanPhone.endsWith(entryClean) ||
+            entryClean.endsWith(cleanPhone))
+      );
+
+    // Check direct shipmentId match scoped to THIS customer
+    if (entry.shipmentId === shipmentId && customerMatches) {
       return true;
+    }
+
+    // Check referenceId idempotency key without bleeding into sibling customers
+    if (entry.referenceId) {
+      if (entry.referenceId === `delivery-reward-${shipmentId}`) {
+        return customerMatches || !entry.customerPhone;
+      }
+      if (cleanPhone && entry.referenceId === `delivery-reward-${shipmentId}-${cleanPhone}`) {
+        return true;
+      }
+      if (customerPhoneOrId && entry.referenceId === `delivery-reward-${shipmentId}-${customerPhoneOrId}`) {
+        return true;
+      }
+      if (orderId && entry.referenceId === `delivery-reward-${shipmentId}-${orderId}`) {
+        return true;
+      }
     }
 
     return false;

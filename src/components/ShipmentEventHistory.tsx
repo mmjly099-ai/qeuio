@@ -57,7 +57,7 @@ export const ShipmentEventHistory: React.FC<ShipmentEventHistoryProps> = ({ even
       <div className="space-y-3">
         {visibleEvents.map((event, index) => (
           <div
-            key={event.id || index}
+            key={`evt-${event.id || 'item'}-${index}`}
             className="p-4 rounded-2xl bg-[#F7F8FA] dark:bg-[#0B132B] hover:bg-white dark:hover:bg-[#0e1935] hover:shadow-xs border border-slate-200 dark:border-slate-800 transition-all flex items-start gap-3.5"
           >
             <div className="w-9 h-9 rounded-xl bg-white dark:bg-[#132240] flex items-center justify-center shadow-xs border border-slate-200 dark:border-[#C5A059]/30 shrink-0 mt-0.5">

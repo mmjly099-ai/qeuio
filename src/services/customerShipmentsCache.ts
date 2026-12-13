@@ -275,11 +275,9 @@ export function deduplicateCustomerShipmentsByTracking(
 ): Shipment[] {
   if (!Array.isArray(shipments) || shipments.length === 0) return [];
 
-  const byTracking = new Map<string, Shipment>();
-
+  const filtered: Shipment[] = [];
   for (const s of shipments) {
     if (!s) continue;
-
     if (verifiedPhone) {
       const ownsPrimary = phonesMatchForCustomerScope(s.phone, verifiedPhone);
       const ownsAdditional = Array.isArray(s.additionalCustomers)
@@ -287,17 +285,46 @@ export function deduplicateCustomerShipmentsByTracking(
         : false;
       if (!ownsPrimary && !ownsAdditional) continue;
     }
+    const trackingKey = normalizeTrackingKeyForDedup(s.trackingNumber);
+    if (!trackingKey && !s.id) continue;
+    filtered.push(s);
+  }
 
+  // First pick the winning (freshest, non-test) shipment ID for each canonical tracking number
+  const winningByTracking = new Map<string, Shipment>();
+  for (const s of filtered) {
     const trackingKey = normalizeTrackingKeyForDedup(s.trackingNumber);
     const dedupKey = trackingKey ? `trk:${trackingKey}` : `id:${s.id || ''}`;
-    if (!trackingKey && !s.id) continue;
-
-    const existing = byTracking.get(dedupKey);
+    const existing = winningByTracking.get(dedupKey);
     if (!existing || compareCustomerShipmentPriority(s, existing) < 0) {
-      byTracking.set(dedupKey, s);
+      winningByTracking.set(dedupKey, s);
     }
   }
 
-  return Array.from(byTracking.values());
+  // Then keep one entry per distinct order inside each winning shipment ID
+  // so a customer with 2+ orders inside the same consolidated shipment sees ALL their orders,
+  // while duplicate DB/test shipment IDs with the same tracking number remain collapsed to the winner.
+  const dedupedOrders = new Map<string, Shipment>();
+  for (const s of filtered) {
+    const trackingKey = normalizeTrackingKeyForDedup(s.trackingNumber);
+    const dedupKey = trackingKey ? `trk:${trackingKey}` : `id:${s.id || ''}`;
+    const winner = winningByTracking.get(dedupKey);
+    if (!winner || s.id !== winner.id) continue;
+
+    const orderKey =
+      s.orderId ||
+      s.orders?.[0]?.orderId ||
+      s.customerOrderNumber ||
+      s.orders?.[0]?.orderNumber ||
+      s.customerId ||
+      'primary';
+    const entryKey = `${s.id}::${orderKey}`;
+    const existingEntry = dedupedOrders.get(entryKey);
+    if (!existingEntry || compareCustomerShipmentPriority(s, existingEntry) < 0) {
+      dedupedOrders.set(entryKey, s);
+    }
+  }
+
+  return Array.from(dedupedOrders.values());
 }
 
