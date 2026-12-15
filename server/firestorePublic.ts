@@ -43,6 +43,13 @@ function buildServerPhoneToken(phone?: string): string | null {
   return clean.length >= 7 ? `last7:${clean.slice(-7)}` : `full:${clean}`;
 }
 
+export function buildServerOrderScopedTrackToken(trackingNumber?: string, orderId?: string): string | null {
+  const cleanTrack = cleanTrackingNumber(trackingNumber || '');
+  const cleanOrder = (orderId || '').trim();
+  if (!cleanTrack || cleanTrack.length < 2 || !cleanOrder) return null;
+  return `${cleanTrack}#ORD:${cleanOrder}`;
+}
+
 export function buildServerPublicTrackingDocId(trackToken: string, phoneToken: string): string {
   return `trk_${sha256Hex(`${trackToken}::${phoneToken}`).slice(0, 48)}`;
 }
@@ -222,8 +229,17 @@ export async function fetchPublicTrackingFromFirestore(
     return { found: false, reachable: true, statusCode: 400 };
   }
 
+  const orderScopedToken = buildServerOrderScopedTrackToken(trackingNumber, options?.orderId);
   const pToken = buildServerPhoneToken(phone);
   const candidateIds: string[] = [];
+  if (orderScopedToken) {
+    if (pToken) {
+      candidateIds.push(buildServerPublicTrackingDocId(orderScopedToken, pToken));
+    }
+    if (options?.allowOpenFallback) {
+      candidateIds.push(buildServerPublicTrackingDocId(orderScopedToken, 'open'));
+    }
+  }
   for (const t of tokens) {
     if (pToken) {
       candidateIds.push(buildServerPublicTrackingDocId(t, pToken));
@@ -233,12 +249,19 @@ export async function fetchPublicTrackingFromFirestore(
     }
   }
 
-  if (candidateIds.length === 0) {
+  const uniqueCandidateIds = Array.from(new Set(candidateIds));
+  if (uniqueCandidateIds.length === 0) {
     return { found: false, reachable: true, statusCode: 400 };
   }
 
   let anyReachable = false;
-  for (const docId of candidateIds) {
+  let phoneMismatchOrderResult: {
+    rawShipment: Shipment;
+    events: any[];
+    notifications: any[];
+  } | null = null;
+
+  for (const docId of uniqueCandidateIds) {
     try {
       const res = await fetchFirestoreDocWithTimeout('public_tracking', docId, 3200);
       if (res.status === 404) {
@@ -272,16 +295,14 @@ export async function fetchPublicTrackingFromFirestore(
         }
 
         if (options?.orderId && matchedOrder?.orderId && matchedOrder.orderId !== options.orderId) {
-          return {
-            found: false,
-            reachable: true,
-            statusCode: 403,
-            result: {
-              success: false,
-              statusCode: 403,
-              error: 'غير مصرح لك بالوصول إلى بيانات طلب عميل آخر.',
-            },
+          // If the same verified phone owns another order inside this consolidated shipment,
+          // check if another candidate or public_phone_tracking holds the requested own order.
+          phoneMismatchOrderResult = {
+            rawShipment,
+            events: Array.isArray(res.data.events) ? res.data.events : [],
+            notifications: Array.isArray(res.data.notifications) ? res.data.notifications : [],
           };
+          continue;
         }
 
         const sanitized = stripInternalCustomerFields(rawShipment);
@@ -303,6 +324,68 @@ export async function fetchPublicTrackingFromFirestore(
     } catch {
       // network/timeout — continue trying or mark unreachable
     }
+  }
+
+  if (phoneMismatchOrderResult && options?.orderId && phone) {
+    try {
+      const byPhone = await fetchPublicPhoneTrackingFromFirestore(phone);
+      const siblingOwn = byPhone.shipments.find(
+        (s) =>
+          (s.id === phoneMismatchOrderResult!.rawShipment.id ||
+            cleanTrackingNumber(s.trackingNumber) === cleanTrackingNumber(trackingNumber)) &&
+          (s.orderId === options.orderId ||
+            s.orders?.some((o) => o.orderId === options.orderId || o.orderNumber === options.orderId))
+      );
+      if (siblingOwn) {
+        const siblingOrder =
+          siblingOwn.orders?.find((o) => o.orderId === options.orderId || o.orderNumber === options.orderId) ||
+          siblingOwn.orders?.[0];
+        return {
+          found: true,
+          reachable: true,
+          statusCode: 200,
+          result: {
+            success: true,
+            statusCode: 200,
+            shipment: stripInternalCustomerFields(siblingOwn),
+            matchedCustomer: siblingOrder
+              ? {
+                  id: siblingOrder.customerId,
+                  orderId: siblingOrder.orderId,
+                  name: siblingOrder.customerName || siblingOwn.customerName,
+                  phone: siblingOrder.customerPhone || phone,
+                  customerOrderNumber: siblingOrder.orderNumber,
+                  currentStageNumber: siblingOrder.currentStageNumber,
+                  currentStage: siblingOrder.currentStage,
+                  status: siblingOrder.status,
+                  isDelivered: siblingOrder.isDelivered,
+                  stages: siblingOrder.stages,
+                }
+              : undefined,
+            matchedOrder: siblingOrder,
+            events: phoneMismatchOrderResult.events.filter(
+              (e) => !e.orderId || e.orderId === options.orderId
+            ),
+            notifications: phoneMismatchOrderResult.notifications.filter(
+              (n) => !n.orderId || n.orderId === options.orderId
+            ),
+          },
+        };
+      }
+    } catch {
+      // fall through to 403
+    }
+
+    return {
+      found: false,
+      reachable: true,
+      statusCode: 403,
+      result: {
+        success: false,
+        statusCode: 403,
+        error: 'غير مصرح لك بالوصول إلى بيانات طلب عميل آخر.',
+      },
+    };
   }
 
   return {

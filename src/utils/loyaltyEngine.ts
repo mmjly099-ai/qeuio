@@ -336,9 +336,15 @@ export function calculateDeliveryPointsBreakdown(
   let pieces = customerPieceCount;
   if (!pieces || pieces <= 0) {
     if (shipment.additionalCustomers && shipment.additionalCustomers.length > 0) {
-      const match = shipment.additionalCustomers.find(
-        (c) => c.id === customer.id || (customer.phone && c.phone === customer.phone)
-      );
+      const normDigits = (val?: string) => (val || '').replace(/\D/g, '').replace(/^00/, '');
+      const custDigits = normDigits(customer.phone);
+      const match = shipment.additionalCustomers.find((c) => {
+        if (c.id === customer.id) return true;
+        const cDigits = normDigits(c.phone);
+        if (!custDigits || !cDigits) return false;
+        if (cDigits === custDigits) return true;
+        return custDigits.length >= 7 && cDigits.length >= 7 && cDigits.slice(-9) === custDigits.slice(-9);
+      });
       if (match?.itemsCount && match.itemsCount > 0) {
         pieces = match.itemsCount;
       }

@@ -137,6 +137,7 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
       setAdditionalCustomers(shipment.additionalCustomers || []);
       setNotes(shipment.notes || '');
       setSilentNotifications(Boolean(shipment.silentNotifications));
+      setSyncStageToAllCustomers(false);
       setErrorMessage(null);
     }
   }, [shipment, shipment?.updatedAt]);
@@ -279,6 +280,16 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
             currentStage: stageLabel,
             status: custStatus,
             isDelivered: isDeliv,
+            deliveryDate: isDeliv ? (c.deliveryDate || nowIso) : undefined,
+            ...(shouldSync
+              ? {
+                  isStageCustomized: false,
+                  excludeFromAutoSync: false,
+                  excludeReason: undefined,
+                  isExceptionalOverride: false,
+                  differsFromMasterStage: false,
+                }
+              : {}),
             stages: buildCustomerStagesFromStageNumber(
               shipment.stages,
               stageNum,
@@ -342,7 +353,7 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
 
         additionalCustomers: validAdditionalCustomers,
         primaryOrderOverride: syncStageToAllCustomers
-          ? undefined
+          ? (null as any)
           : shipment.primaryOrderOverride
           ? {
               ...shipment.primaryOrderOverride,
@@ -1225,6 +1236,7 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
                                     isStageCustomized: isCustom,
                                     excludeFromAutoSync: isCustom,
                                     excludeReason: isCustom ? `تخصيص المرحلة #${num}` : undefined,
+                                    ...(isCustom ? {} : { isExceptionalOverride: false, exceptionalNote: undefined }),
                                     updatedAt: now,
                                   });
                                 }}
@@ -1250,10 +1262,12 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
                                 min="0"
                                 value={cust.totalAmount ?? cust.originalOrderPrice ?? ''}
                                 onChange={(e) => {
-                                  const val = e.target.value ? Number(e.target.value) : undefined;
+                                  const val = e.target.value !== '' ? Number(e.target.value) : undefined;
+                                  const paid = cust.paidAmount !== undefined ? Number(cust.paidAmount) : 0;
                                   handleUpdateCustomerFields(idx, {
                                     totalAmount: val,
                                     originalOrderPrice: val,
+                                    remainingAmount: val !== undefined ? Math.max(0, val - paid) : undefined,
                                   });
                                 }}
                                 placeholder="0.00"
@@ -1269,7 +1283,15 @@ export const EditShipmentModal: React.FC<EditShipmentModalProps> = ({
                                 type="number"
                                 min="0"
                                 value={cust.paidAmount ?? ''}
-                                onChange={(e) => handleUpdateCustomer(idx, 'paidAmount', e.target.value ? Number(e.target.value) : undefined)}
+                                onChange={(e) => {
+                                  const paid = e.target.value !== '' ? Number(e.target.value) : undefined;
+                                  const tot = cust.totalAmount ?? cust.originalOrderPrice;
+                                  handleUpdateCustomerFields(idx, {
+                                    paidAmount: paid,
+                                    remainingAmount:
+                                      tot !== undefined ? Math.max(0, Number(tot) - (paid || 0)) : undefined,
+                                  });
+                                }}
                                 placeholder="0.00"
                                 className="w-full h-8 px-2 rounded-lg bg-white dark:bg-[#0B132B] border border-slate-300 dark:border-slate-700 text-xs font-bold text-[#1A3668] dark:text-[#F3F4F6]"
                               />

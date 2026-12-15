@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { ServerDatabase } from '../server/db';
-import { createApp } from '../server';
+import { createApp, resetTrackingRateLimiter } from '../server';
 import { DEFAULT_STAGE_CONFIG } from '../src/data/initialData';
 import {
   buildUnifiedTimelineStages,
@@ -18,7 +18,8 @@ import { DEFAULT_LOYALTY_SETTINGS, isDeliveryRewardAlreadyAwarded } from '../src
 import { deduplicateCustomerShipmentsByTracking } from '../src/services/customerShipmentsCache';
 import { TrackingAPI } from '../src/services/api';
 import { LocalStore } from '../src/services/storage';
-import { FirebaseStore } from '../src/services/firebase';
+import { FirebaseStore, getPublicTrackingCandidateIds } from '../src/services/firebase';
+import { buildServerOrderScopedTrackToken, buildServerPublicTrackingDocId } from '../server/firestorePublic';
 import type { Shipment, ShipmentCustomer, PointsLedgerEntry } from '../src/types';
 
 function makeConsolidatedTestShipment(now = '2026-12-01T10:00:00.000Z'): Shipment {
@@ -131,6 +132,7 @@ describe('TOP STORE Consolidated Shipments — Full Repair Verification Suite', 
   }
 
   beforeEach(async () => {
+    resetTrackingRateLimiter();
     backingStore = new Map<string, string>();
     Object.defineProperty(globalThis, 'window', {
       value: globalThis,
@@ -634,5 +636,183 @@ describe('TOP STORE Consolidated Shipments — Full Repair Verification Suite', 
     expect(deliveredSingle).not.toBeNull();
     expect(deliveredSingle!.status).toBe('completed');
     expect(LocalStore.getPointsLedger().some((e) => e.shipmentId === singleShip.id)).toBe(true);
+  });
+
+  it('9. Un-delivering stage 8 sub-customer resets status/deliveryDate cleanly and null primaryOrderOverride removes override', async () => {
+    const freshNow = new Date().toISOString();
+    const base = makeConsolidatedTestShipment(freshNow);
+    const withOverride = updateIndividualOrderStage(base, {
+      mode: 'individual',
+      targetOrderId: 'ord-rep-1',
+      targetCustomerId: 'primary',
+      targetStageNumber: 7,
+      customNote: 'استثناء مؤقت',
+      silent: true,
+    }).updatedShipment;
+
+    // Deliver sub1 at stage 8
+    const deliveredSub = updateIndividualOrderStage(withOverride, {
+      mode: 'individual',
+      targetOrderId: 'ord-rep-2',
+      targetCustomerId: 'cust-sub-1',
+      targetStageNumber: 8,
+      markAsDelivered: true,
+      silent: true,
+    }).updatedShipment;
+
+    db.saveShipment(deliveredSub);
+    LocalStore.saveShipments([deliveredSub]);
+
+    // Now un-deliver sub1 at stage 8 (still at stage 8, status 'current', isDelivered: false)
+    // AND clear primaryOrderOverride with null
+    const updatedSubs = (deliveredSub.additionalCustomers || []).map((c) =>
+      c.id === 'cust-sub-1'
+        ? {
+            ...c,
+            currentStageNumber: 8,
+            isDelivered: false,
+            status: 'current' as const,
+            deliveryDate: undefined,
+            isStageCustomized: true,
+            excludeFromAutoSync: true,
+            isExceptionalOverride: false,
+          }
+        : c
+    );
+
+    const saved = await TrackingAPI.updateShipment(deliveredSub.id, {
+      additionalCustomers: updatedSubs,
+      primaryOrderOverride: null as any,
+    });
+
+    const subAfter = saved.additionalCustomers?.find((c) => c.id === 'cust-sub-1');
+    expect(subAfter?.isDelivered).toBe(false);
+    expect(subAfter?.status).toBe('current');
+    expect(subAfter?.deliveryDate).toBeUndefined();
+    expect(subAfter?.isExceptionalOverride).toBe(false);
+    expect(saved.primaryOrderOverride).toBeUndefined();
+
+    const serverShip = db.getShipmentById(deliveredSub.id)!;
+    expect(serverShip.primaryOrderOverride).toBeUndefined();
+    const serverSub = serverShip.additionalCustomers?.find((c) => c.id === 'cust-sub-1');
+    expect(serverSub?.isDelivered).toBe(false);
+    expect(serverSub?.status).toBe('current');
+    expect(serverSub?.deliveryDate).toBeUndefined();
+  });
+
+  it('10. updateIndividualOrderStage prioritizes exact targetOrderId and isolates same-phone orders', () => {
+    const base = makeConsolidatedTestShipment();
+    // Target Sub3 (shares phone 771000001 with Primary) by its orderId 'ord-rep-4'
+    const resSub = updateIndividualOrderStage(base, {
+      mode: 'individual',
+      targetOrderId: 'ord-rep-4',
+      targetCustomerId: 'cust-sub-3-same',
+      targetStageNumber: 6,
+      silent: true,
+    });
+    expect(resSub.hasChanged).toBe(true);
+    expect(resSub.updatedShipment.currentStageNumber).toBe(3); // Primary master untouched
+    expect(resSub.updatedShipment.primaryOrderOverride).toBeUndefined();
+    expect(
+      resSub.updatedShipment.additionalCustomers?.find((c) => c.id === 'cust-sub-3-same')?.currentStageNumber
+    ).toBe(6);
+
+    // Target Primary by 'ord-rep-1' without touching Sub3
+    const resPrimary = updateIndividualOrderStage(resSub.updatedShipment, {
+      mode: 'individual',
+      targetOrderId: 'ord-rep-1',
+      targetCustomerId: 'primary',
+      targetStageNumber: 5,
+      silent: true,
+    });
+    expect(resPrimary.hasChanged).toBe(true);
+    expect(resPrimary.updatedShipment.primaryOrderOverride?.currentStageNumber).toBe(5);
+    expect(
+      resPrimary.updatedShipment.additionalCustomers?.find((c) => c.id === 'cust-sub-3-same')?.currentStageNumber
+    ).toBe(6);
+  });
+
+  it('11. OrderId-scoped public tracking IDs prevent multi-order collision and getCustomers aggregates sub-customer totals', () => {
+    const t1 = buildServerOrderScopedTrackToken('TS-REP-9001', 'ord-rep-1');
+    const t2 = buildServerOrderScopedTrackToken('TS-REP-9001', 'ord-rep-4');
+    expect(t1).not.toBeNull();
+    expect(t2).not.toBeNull();
+    expect(t1).not.toBe(t2);
+
+    const ids1 = getPublicTrackingCandidateIds('TS-REP-9001', '771000001', false, 'ord-rep-1');
+    const ids2 = getPublicTrackingCandidateIds('TS-REP-9001', '771000001', false, 'ord-rep-4');
+    expect(ids1[0]).not.toBe(ids2[0]);
+    expect(ids1[0]).toBe(buildServerPublicTrackingDocId(t1!, 'last7:1000001'));
+
+    const ship = makeConsolidatedTestShipment();
+    ship.totalAmount = 10000;
+    ship.paidAmount = 4000;
+    ship.remainingAmount = 6000;
+    ship.additionalCustomers = (ship.additionalCustomers || []).map((c) =>
+      c.id === 'cust-sub-1'
+        ? { ...c, totalAmount: 8000, paidAmount: 5000, remainingAmount: 3000 }
+        : c
+    );
+    db.saveShipment(ship);
+
+    const subSearch = db.getCustomers('ORD-2002');
+    const subCust = subSearch.find((c) => c.phone === '771000002');
+    expect(subCust).toBeDefined();
+    expect(subCust!.totalAmount).toBe(8000);
+    expect(subCust!.totalPaid).toBe(5000);
+    expect(subCust!.totalRemaining).toBe(3000);
+  });
+
+  it('12. createShipment populates consolidated orderId/exclusions and updateShipment awards loyalty when an individual sub-customer is delivered', async () => {
+    const created = await TrackingAPI.createShipment({
+      trackingNumber: 'TS-CREAT-555',
+      customerId: 'cust-creat-1',
+      customerName: 'عميل رئيسي جديد',
+      phone: '775551111',
+      origin: 'Shenzhen, China',
+      destination: 'صنعاء، اليمن',
+      currentStageNumber: 3,
+      currentStage: DEFAULT_STAGE_CONFIG[2].stageName,
+      status: 'current',
+      currentLocation: DEFAULT_STAGE_CONFIG[2].location,
+      estimatedDelivery: '2026-12-25T10:00:00.000Z',
+      controlMode: 'automatic',
+      additionalCustomers: [
+        {
+          id: 'sub-early-1',
+          name: 'عميل فرعي مبكر',
+          phone: '775552222',
+          customerOrderNumber: 'ORD-555-2',
+          itemsCount: 3,
+          currentStageNumber: 6,
+          status: 'current',
+          isDelivered: false,
+        },
+      ],
+    });
+
+    expect(created.orderId).toBeTruthy();
+    expect(created.orders).toHaveLength(2);
+    expect(created.consolidatedSyncStatus).toBe('partial');
+    const sub = created.additionalCustomers![0];
+    expect(sub.orderId).toBeTruthy();
+    expect(sub.isStageCustomized).toBe(true);
+    expect(sub.excludeFromAutoSync).toBe(true);
+
+    // Mark only the sub-customer delivered via updateShipment while master remains 'current' stage 3
+    await TrackingAPI.updateShipment(created.id, {
+      additionalCustomers: [
+        {
+          ...sub,
+          currentStageNumber: 8,
+          isDelivered: true,
+          status: 'completed',
+        },
+      ],
+    });
+
+    const ledger = LocalStore.getPointsLedger();
+    expect(ledger.some((e) => e.shipmentId === created.id && e.customerPhone.includes('775552222'))).toBe(true);
+    expect(ledger.some((e) => e.shipmentId === created.id && e.customerPhone.includes('775551111'))).toBe(false);
   });
 });

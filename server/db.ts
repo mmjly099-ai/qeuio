@@ -775,7 +775,16 @@ export class ServerDatabase {
       sanitizedUpdates.additionalCustomers = sanitizedUpdates.additionalCustomers.map((ac, acIdx) => {
         const prev = ac.id ? prevSubMap.get(ac.id) : undefined;
         const rawStageNum = Math.max(1, Math.min(8, Number(ac.currentStageNumber || prev?.currentStageNumber || 1)));
-        const custStatus: ShipmentStatus = ac.isDelivered ? 'completed' : (ac.status || prev?.status || 'current');
+        const fallbackStatus: ShipmentStatus =
+          prev?.status && (ac.isDelivered !== false || prev.status !== 'completed')
+            ? prev.status
+            : 'current';
+        const custStatus: ShipmentStatus =
+          ac.isDelivered === true
+            ? 'completed'
+            : ac.isDelivered === false && ac.status === 'completed'
+            ? 'current'
+            : ac.status || fallbackStatus;
         const isCustDelivered = Boolean(
           ac.isDelivered !== undefined
             ? ac.isDelivered
@@ -797,7 +806,7 @@ export class ServerDatabase {
         const safePhone = (ac.phone || '').trim() || prev?.phone || '';
 
         const nextId = ac.id || prev?.id || `cust-sub-${Date.now()}-${acIdx}`;
-        return {
+        const resultCustomer: ShipmentCustomer = {
           ...(prev || {}),
           ...ac,
           id: nextId,
@@ -825,6 +834,29 @@ export class ServerDatabase {
           ),
           updatedAt: now,
         };
+        if (resultCustomer.totalAmount !== undefined && resultCustomer.remainingAmount === undefined) {
+          resultCustomer.remainingAmount = Math.max(
+            0,
+            Number(resultCustomer.totalAmount) - Number(resultCustomer.paidAmount || 0)
+          );
+        }
+        if (isCustDelivered) {
+          resultCustomer.deliveryDate = ac.deliveryDate || prev?.deliveryDate || now;
+        } else {
+          delete resultCustomer.deliveryDate;
+        }
+        if (
+          ac.isStageCustomized === false &&
+          ac.excludeFromAutoSync === false &&
+          ac.isExceptionalOverride !== true
+        ) {
+          delete resultCustomer.excludeReason;
+          delete resultCustomer.exceptionalOverrideAt;
+          delete resultCustomer.exceptionalOverrideBy;
+          delete resultCustomer.exceptionalNote;
+          resultCustomer.isExceptionalOverride = false;
+        }
+        return resultCustomer;
       });
     }
 
@@ -1290,21 +1322,31 @@ export class ServerDatabase {
     const settings = this.getSettings();
     const existingOrders = ensureConsolidatedOrders(current, settings);
     const trimmedTarget = (targetIdentifier || '').trim();
-    const matchedTarget = existingOrders.find(
-      (o) =>
-        o.orderId === trimmedTarget ||
-        o.id === trimmedTarget ||
-        o.orderNumber === trimmedTarget ||
-        o.customerId === trimmedTarget ||
-        (trimmedTarget === 'primary' && o.isPrimary) ||
-        (options.targetOrderId &&
-          (o.orderId === options.targetOrderId ||
-            o.id === options.targetOrderId ||
-            o.orderNumber === options.targetOrderId)) ||
-        (options.targetCustomerId &&
-          (o.customerId === options.targetCustomerId ||
-            (options.targetCustomerId === 'primary' && o.isPrimary)))
-    );
+    const matchedTarget =
+      (options.targetOrderId
+        ? existingOrders.find(
+            (o) =>
+              o.orderId === options.targetOrderId ||
+              o.id === options.targetOrderId ||
+              o.orderNumber === options.targetOrderId
+          )
+        : undefined) ||
+      existingOrders.find(
+        (o) =>
+          o.orderId === trimmedTarget ||
+          o.id === trimmedTarget ||
+          (trimmedTarget === 'primary' && o.isPrimary)
+      ) ||
+      (options.targetCustomerId
+        ? existingOrders.find(
+            (o) =>
+              (options.targetCustomerId === 'primary' && o.isPrimary) ||
+              (!o.isPrimary && o.customerId === options.targetCustomerId)
+          ) || existingOrders.find((o) => o.customerId === options.targetCustomerId)
+        : undefined) ||
+      existingOrders.find(
+        (o) => o.customerId === trimmedTarget || o.orderNumber === trimmedTarget
+      );
 
     if (!matchedTarget) {
       return {
@@ -1976,9 +2018,9 @@ export class ServerDatabase {
               isDelivered: ord.isDelivered,
               stages: ord.stages,
             }
-          : s.additionalCustomers?.find(
-              (c) => c.id === ord.customerId || isPhoneMatching(c.phone, ord.customerPhone)
-            );
+          : s.additionalCustomers?.find((c) => c.orderId && ord.orderId && c.orderId === ord.orderId) ||
+            s.additionalCustomers?.find((c) => c.id === ord.customerId) ||
+            s.additionalCustomers?.find((c) => isPhoneMatching(c.phone, ord.customerPhone));
 
         const sanitizedShipment = sanitizeShipmentForCustomer(s, matchedCust, ord);
         const notifs = filterNotificationsForCustomer(this.getNotifications(s.id), {
@@ -2161,23 +2203,35 @@ export class ServerDatabase {
           if (ac.phone && ac.name) {
             const clean = cleanPhoneNumber(ac.phone);
             if (clean) {
+              const acTot = Number(ac.totalAmount ?? ac.originalOrderPrice ?? 0);
+              const acPaid = Number(ac.paidAmount ?? 0);
+              const acRem =
+                ac.remainingAmount !== undefined
+                  ? Number(ac.remainingAmount)
+                  : Math.max(0, acTot - acPaid);
               const existing = customerMap.get(clean);
               if (!existing) {
                 customerMap.set(clean, {
                   id: ac.id || `cust-${clean.slice(-6)}`,
                   name: ac.name,
                   phone: ac.phone,
-                  address: s.destination || '',
+                  address: ac.orderLocation || ac.deliveryAddress || s.destination || '',
                   createdAt: s.createdAt || new Date().toISOString(),
                   lastShipment: s.trackingNumber,
                   totalShipments: 1,
-                  totalAmount: 0,
-                  totalPaid: 0,
-                  totalRemaining: 0,
+                  totalAmount: acTot,
+                  totalPaid: acPaid,
+                  totalRemaining: acRem,
                 });
               } else {
                 existing.totalShipments = (existing.totalShipments || 0) + 1;
                 if (!existing.lastShipment) existing.lastShipment = s.trackingNumber;
+                if (!existing.address && (ac.orderLocation || s.destination)) {
+                  existing.address = ac.orderLocation || s.destination;
+                }
+                existing.totalAmount = (existing.totalAmount || 0) + acTot;
+                existing.totalPaid = (existing.totalPaid || 0) + acPaid;
+                existing.totalRemaining = (existing.totalRemaining || 0) + acRem;
               }
             }
           }
@@ -2196,13 +2250,31 @@ export class ServerDatabase {
         if (c.name && c.name.toLowerCase().includes(q)) return true;
         if (cleanQ && (cleanPhoneNumber(c.phone).includes(cleanQ) || isPhoneMatching(c.phone, cleanQ))) return true;
         if (cleanTrackQ && c.lastShipment && cleanTrackingNumber(c.lastShipment).includes(cleanTrackQ)) return true;
-        // Search in shipments linked to this customer
-        const hasMatchingShipment = this.data.shipments.some(
-          (s) =>
-            (s.customerId === c.id || isPhoneMatching(s.phone, c.phone)) &&
-            (cleanTrackingNumber(s.trackingNumber).includes(cleanTrackQ) ||
-              (s.orderNumber && s.orderNumber.toLowerCase().includes(q)))
-        );
+        // Search in shipments linked to this customer (primary OR consolidated additionalCustomers)
+        const hasMatchingShipment = this.data.shipments.some((s) => {
+          const isLinked =
+            s.customerId === c.id ||
+            isPhoneMatching(s.phone, c.phone) ||
+            Boolean(
+              s.additionalCustomers?.some(
+                (ac) => ac.id === c.id || isPhoneMatching(ac.phone, c.phone)
+              )
+            );
+          if (!isLinked) return false;
+          if (cleanTrackQ && cleanTrackingNumber(s.trackingNumber).includes(cleanTrackQ)) return true;
+          if (s.orderNumber && s.orderNumber.toLowerCase().includes(q)) return true;
+          if (s.customerOrderNumber && s.customerOrderNumber.toLowerCase().includes(q)) return true;
+          if (
+            s.additionalCustomers?.some(
+              (ac) =>
+                (ac.id === c.id || isPhoneMatching(ac.phone, c.phone)) &&
+                ac.customerOrderNumber?.toLowerCase().includes(q)
+            )
+          ) {
+            return true;
+          }
+          return false;
+        });
         if (hasMatchingShipment) return true;
         return false;
       });

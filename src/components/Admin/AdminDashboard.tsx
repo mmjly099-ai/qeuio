@@ -61,7 +61,7 @@ import {
   EnvironmentAlignmentResult,
   MigrationReport,
 } from '../../types';
-import { TrackingAPI, cleanPhoneNumber } from '../../services/api';
+import { TrackingAPI, cleanPhoneNumber, isPhoneMatching } from '../../services/api';
 import { FirebaseStore } from '../../services/firebase';
 import { mergeShipmentsSafely } from '../../services/firestoreSyncHub';
 import type {
@@ -2601,9 +2601,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               .map((cust, custIdx) => {
                 const custShipments = shipments.filter(
                   (s) =>
-                    s.phone === cust.phone ||
+                    isPhoneMatching(s.phone, cust.phone) ||
                     s.clientName === cust.name ||
-                    (s.additionalCustomers && s.additionalCustomers.some((ac) => ac.phone === cust.phone))
+                    (s.additionalCustomers &&
+                      s.additionalCustomers.some((ac) => isPhoneMatching(ac.phone, cust.phone)))
                 );
                 const lastShipment = custShipments[0];
 

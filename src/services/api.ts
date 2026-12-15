@@ -568,6 +568,7 @@ async function syncShipmentWithServerAndCloud(
       headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         ...payloadForWrite,
+        primaryOrderOverride: payloadForWrite.primaryOrderOverride ?? null,
         expectedVersion: baseVersion,
         forceOverwrite: Boolean(options?.forceOverwrite),
       }),
@@ -1268,7 +1269,8 @@ export const TrackingAPI = {
         const candidateDocIds = getPublicTrackingCandidateIds(
           trackingNumber,
           phone,
-          !isPhoneRequired
+          !isPhoneRequired,
+          options?.orderId
         );
         logShipmentPathDiagnostic({
           operation: 'TrackingAPI.verifyShipment',
@@ -2062,14 +2064,28 @@ export const TrackingAPI = {
     const cleanTracking = cleanTrackingNumber(data.trackingNumber) || data.trackingNumber.trim();
     const cleanPhone = normalizeNumeralsAndText(data.phone).trim();
 
+    const masterStageNum = currentStageObj.stageNumber;
+    const isMasterCompleted = (data.status || 'current') === 'completed';
     const sanitizedAdditionalCustomers: ShipmentCustomer[] = (data.additionalCustomers || []).map((c, idx) => {
-      const custStageNum = c.currentStageNumber ? Number(c.currentStageNumber) : 1;
-      const stageConfig = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === custStageNum) || DEFAULT_STAGE_CONFIG[0];
+      const custId = c.id || `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${idx}`;
+      const custStageNum = c.currentStageNumber ? Math.max(1, Math.min(8, Number(c.currentStageNumber))) : masterStageNum;
       const custStatus: ShipmentStatus = c.isDelivered ? 'completed' : (c.status || 'current');
       const isCustDelivered = Boolean(c.isDelivered || custStatus === 'completed' || (custStageNum === 8 && c.status !== 'paused' && c.status !== 'delayed' && c.status !== 'current'));
+      const effStageNum = isCustDelivered ? 8 : custStageNum;
+      const stageConfig = DEFAULT_STAGE_CONFIG.find((sc) => sc.stageNumber === effStageNum) || DEFAULT_STAGE_CONFIG[0];
+      const differs = effStageNum !== masterStageNum || (c.isStageCustomized ?? false) || (c.excludeFromAutoSync ?? false);
+      const custTotal = c.totalAmount !== undefined && (c.totalAmount as unknown) !== '' ? Number(c.totalAmount) : undefined;
+      const custPaid = c.paidAmount !== undefined && (c.paidAmount as unknown) !== '' ? Number(c.paidAmount) : undefined;
+      const custRem =
+        c.remainingAmount !== undefined && (c.remainingAmount as unknown) !== ''
+          ? Number(c.remainingAmount)
+          : custTotal !== undefined
+          ? Math.max(0, custTotal - (custPaid || 0))
+          : undefined;
       return {
         ...c,
-        id: c.id || `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${idx}`,
+        id: custId,
+        orderId: c.orderId || `ord-${id}-${custId}`,
         name: (c.name || '').trim() || (c.customerOrderNumber?.trim() ? `عميل #${c.customerOrderNumber.trim()}` : `عميل مشترك #${idx + 2}`),
         phone: normalizeNumeralsAndText(c.phone || '').trim() || `77${Math.floor(1000000 + Math.random() * 9000000)}`,
         customerOrderNumber: c.customerOrderNumber?.trim() || undefined,
@@ -2080,19 +2096,19 @@ export const TrackingAPI = {
         orderDate: c.orderDate?.trim() || undefined,
         packageDetails: c.packageDetails?.trim() || '',
         itemsCount: c.itemsCount !== undefined && (c.itemsCount as unknown) !== '' ? Number(c.itemsCount) : undefined,
-        totalAmount: c.totalAmount !== undefined && (c.totalAmount as unknown) !== '' ? Number(c.totalAmount) : undefined,
-        originalOrderPrice: c.originalOrderPrice !== undefined && (c.originalOrderPrice as unknown) !== '' ? Number(c.originalOrderPrice) : (c.totalAmount !== undefined && (c.totalAmount as unknown) !== '' ? Number(c.totalAmount) : undefined),
+        totalAmount: custTotal,
+        originalOrderPrice: c.originalOrderPrice !== undefined && (c.originalOrderPrice as unknown) !== '' ? Number(c.originalOrderPrice) : custTotal,
         commissionAmount: c.commissionAmount !== undefined && (c.commissionAmount as unknown) !== '' ? Number(c.commissionAmount) : undefined,
         shippingCostAmount: c.shippingCostAmount !== undefined && (c.shippingCostAmount as unknown) !== '' ? Number(c.shippingCostAmount) : undefined,
-        paidAmount: c.paidAmount !== undefined && (c.paidAmount as unknown) !== '' ? Number(c.paidAmount) : undefined,
-        remainingAmount: c.remainingAmount !== undefined && (c.remainingAmount as unknown) !== '' ? Number(c.remainingAmount) : undefined,
-        currentStageNumber: custStageNum,
+        paidAmount: custPaid,
+        remainingAmount: custRem,
+        currentStageNumber: effStageNum,
         currentStage: isCustDelivered ? 'تم التسليم بنجاح' : (c.currentStage || stageConfig.stageName),
-        status: custStatus,
+        status: isCustDelivered ? 'completed' : custStatus,
         stages: buildCustomerStagesFromStageNumber(
           stages,
-          custStageNum,
-          custStatus,
+          effStageNum,
+          isCustDelivered ? 'completed' : custStatus,
           c.stages,
           now,
           data.origin,
@@ -2101,6 +2117,18 @@ export const TrackingAPI = {
         ),
         notes: c.notes?.trim() || '',
         isDelivered: isCustDelivered,
+        ...(isCustDelivered ? { deliveryDate: c.deliveryDate || now } : {}),
+        isStageCustomized: differs,
+        excludeFromAutoSync: differs,
+        ...(differs
+          ? {
+              excludeReason:
+                c.excludeReason ||
+                (isCustDelivered
+                  ? 'تم التسليم عند الإنشاء'
+                  : `مرحلة مخصصة عند الإضافة (#${effStageNum})`),
+            }
+          : {}),
         updatedAt: now,
       };
     });
@@ -2108,6 +2136,7 @@ export const TrackingAPI = {
     const newShipment: Shipment = {
       id,
       trackingNumber: cleanTracking,
+      orderId: data.orderId || `ord-${id}-primary`,
       customerId: data.customerId || `cust-${Date.now()}`,
       customerName: data.customerName.trim(),
       phone: cleanPhone,
@@ -2115,9 +2144,10 @@ export const TrackingAPI = {
       additionalCustomers: sanitizedAdditionalCustomers,
       origin: data.origin.trim(),
       destination: data.destination.trim(),
-      currentStage: currentStageObj.stageName,
-      currentStageNumber: currentStageObj.stageNumber,
+      currentStage: isMasterCompleted ? 'تم التسليم بنجاح' : currentStageObj.stageName,
+      currentStageNumber: masterStageNum,
       status: data.status || 'current',
+      ...(isMasterCompleted ? { deliveredAt: now, deliveryDate: now } : {}),
       currentLocation: currentStageObj.location,
       createdAt: now,
       updatedAt: now,
@@ -2137,7 +2167,17 @@ export const TrackingAPI = {
       totalAmount: data.totalAmount !== undefined && (data.totalAmount as unknown) !== '' ? Number(data.totalAmount) : undefined,
       paidAmount: data.paidAmount !== undefined && (data.paidAmount as unknown) !== '' ? Number(data.paidAmount) : undefined,
       remainingAmount: data.remainingAmount !== undefined && (data.remainingAmount as unknown) !== '' ? Number(data.remainingAmount) : undefined,
+      version: 1,
+      syncVersion: 1,
     };
+
+    const initialOrders = ensureConsolidatedOrders(newShipment, LocalStore.getSettings() || undefined);
+    newShipment.orders = initialOrders;
+    newShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      newShipment.currentStageNumber,
+      initialOrders,
+      newShipment.status
+    );
 
     shipments.unshift(newShipment);
     LocalStore.saveShipments(shipments);
@@ -2246,14 +2286,35 @@ export const TrackingAPI = {
       recordMutationFailure('createShipment.serverBackup', postRes.reason, { targetId: id });
     }
 
+    let serverCreatedVersion: { version?: number; syncVersion?: number } | null = null;
+    if (postRes.status === 'fulfilled' && postRes.value.ok) {
+      const serverBody = await postRes.value.json().catch(() => null);
+      if (serverBody && typeof serverBody.version === 'number') {
+        serverCreatedVersion = {
+          version: serverBody.version,
+          syncVersion: serverBody.syncVersion ?? serverBody.version,
+        };
+      }
+    }
+
     let createdFinal: Shipment = { ...newShipment };
 
     if (cloudRes.status === 'fulfilled') {
       const cr = cloudRes.value;
       createdFinal = {
         ...createdFinal,
-        version: cr.version,
-        syncVersion: cr.syncVersion,
+        version:
+          cr.state === 'local_only' && serverCreatedVersion?.version
+            ? serverCreatedVersion.version
+            : typeof cr.version === 'number'
+            ? cr.version
+            : createdFinal.version,
+        syncVersion:
+          cr.state === 'local_only' && serverCreatedVersion?.syncVersion
+            ? serverCreatedVersion.syncVersion
+            : typeof cr.syncVersion === 'number'
+            ? cr.syncVersion
+            : createdFinal.syncVersion,
         operationId: cr.operationId,
         lastSyncOpId: cr.operationId,
         actorId: cr.actorId,
@@ -2383,9 +2444,16 @@ export const TrackingAPI = {
       sanitizedUpdates.additionalCustomers = sanitizedUpdates.additionalCustomers.map((c, idx) => {
         const prevSub = c.id ? existingSubMap.get(c.id) : undefined;
         const rawCustStageNum = c.currentStageNumber ? Number(c.currentStageNumber) : (prevSub?.currentStageNumber || 1);
-        const custStatus: ShipmentStatus = c.isDelivered
-          ? 'completed'
-          : (c.status || prevSub?.status || 'current');
+        const fallbackStatus: ShipmentStatus =
+          prevSub?.status && (c.isDelivered !== false || prevSub.status !== 'completed')
+            ? prevSub.status
+            : 'current';
+        const custStatus: ShipmentStatus =
+          c.isDelivered === true
+            ? 'completed'
+            : c.isDelivered === false && c.status === 'completed'
+            ? 'current'
+            : c.status || fallbackStatus;
         const isCustDelivered = Boolean(
           c.isDelivered !== undefined
             ? c.isDelivered
@@ -2403,10 +2471,20 @@ export const TrackingAPI = {
           ? trimmedName
           : stageConfig.stageName;
 
+        const nextSubId = c.id || prevSub?.id || `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${idx}`;
+        const calcSubTotal = c.totalAmount !== undefined && (c.totalAmount as unknown) !== '' ? Number(c.totalAmount) : undefined;
+        const calcSubPaid = c.paidAmount !== undefined && (c.paidAmount as unknown) !== '' ? Number(c.paidAmount) : undefined;
+        const calcSubRemaining =
+          c.remainingAmount !== undefined && (c.remainingAmount as unknown) !== ''
+            ? Number(c.remainingAmount)
+            : calcSubTotal !== undefined
+            ? Math.max(0, calcSubTotal - (calcSubPaid || 0))
+            : undefined;
         const mergedCustomer: ShipmentCustomer = {
           ...(prevSub || {}),
           ...c,
-          id: c.id || prevSub?.id || `cust-sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${idx}`,
+          id: nextSubId,
+          orderId: c.orderId || prevSub?.orderId || `ord-${id}-${nextSubId}`,
           name: (c.name || '').trim() || prevSub?.name || (c.customerOrderNumber?.trim() ? `عميل #${c.customerOrderNumber.trim()}` : `عميل مشترك #${idx + 2}`),
           phone: normalizeNumeralsAndText(c.phone || '').trim() || prevSub?.phone || `77${Math.floor(1000000 + Math.random() * 9000000)}`,
           customerOrderNumber: c.customerOrderNumber?.trim() || undefined,
@@ -2417,12 +2495,12 @@ export const TrackingAPI = {
           orderDate: c.orderDate?.trim() || undefined,
           packageDetails: c.packageDetails?.trim() || '',
           itemsCount: c.itemsCount !== undefined && (c.itemsCount as unknown) !== '' ? Number(c.itemsCount) : undefined,
-          totalAmount: c.totalAmount !== undefined && (c.totalAmount as unknown) !== '' ? Number(c.totalAmount) : undefined,
+          totalAmount: calcSubTotal,
           originalOrderPrice: c.originalOrderPrice !== undefined && (c.originalOrderPrice as unknown) !== '' ? Number(c.originalOrderPrice) : undefined,
           commissionAmount: c.commissionAmount !== undefined && (c.commissionAmount as unknown) !== '' ? Number(c.commissionAmount) : prevSub?.commissionAmount,
           shippingCostAmount: c.shippingCostAmount !== undefined && (c.shippingCostAmount as unknown) !== '' ? Number(c.shippingCostAmount) : prevSub?.shippingCostAmount,
-          paidAmount: c.paidAmount !== undefined && (c.paidAmount as unknown) !== '' ? Number(c.paidAmount) : undefined,
-          remainingAmount: c.remainingAmount !== undefined && (c.remainingAmount as unknown) !== '' ? Number(c.remainingAmount) : undefined,
+          paidAmount: calcSubPaid,
+          remainingAmount: calcSubRemaining,
           currentStageNumber: custStageNum,
           currentStage: safeStageName,
           status: isCustDelivered ? 'completed' : custStatus,
@@ -2438,12 +2516,27 @@ export const TrackingAPI = {
           ),
           notes: c.notes?.trim() || '',
           isDelivered: isCustDelivered,
-          deliveryDate: isCustDelivered ? (c.deliveryDate || prevSub?.deliveryDate || now) : undefined,
           isStageCustomized: c.isStageCustomized ?? prevSub?.isStageCustomized,
           excludeFromAutoSync: c.excludeFromAutoSync ?? prevSub?.excludeFromAutoSync,
-          excludeReason: c.excludeReason ?? prevSub?.excludeReason,
+          excludeReason: c.excludeReason ?? (c.isStageCustomized === false && c.excludeFromAutoSync === false ? undefined : prevSub?.excludeReason),
           updatedAt: now,
         };
+        if (isCustDelivered) {
+          mergedCustomer.deliveryDate = c.deliveryDate || prevSub?.deliveryDate || now;
+        } else {
+          delete mergedCustomer.deliveryDate;
+        }
+        if (
+          c.isStageCustomized === false &&
+          c.excludeFromAutoSync === false &&
+          c.isExceptionalOverride !== true
+        ) {
+          delete mergedCustomer.excludeReason;
+          delete mergedCustomer.exceptionalOverrideAt;
+          delete mergedCustomer.exceptionalOverrideBy;
+          delete mergedCustomer.exceptionalNote;
+          mergedCustomer.isExceptionalOverride = false;
+        }
         return mergedCustomer;
       });
 
@@ -2479,6 +2572,10 @@ export const TrackingAPI = {
       ...sanitizedUpdates,
       updatedAt: now,
     };
+
+    if ((sanitizedUpdates as any).primaryOrderOverride === null) {
+      delete updated.primaryOrderOverride;
+    }
 
     if (updated.status === 'completed' && sanitizedUpdates.status === 'completed') {
       updated.currentStageNumber = 8;
@@ -2587,16 +2684,25 @@ export const TrackingAPI = {
       LocalStore.saveShipment(updated);
     }
 
+    const hasAnyDeliveredOrder =
+      updated.status === 'completed' ||
+      updated.primaryOrderOverride?.isDelivered === true ||
+      updated.primaryOrderOverride?.status === 'completed' ||
+      Boolean(
+        updated.additionalCustomers?.some(
+          (ac) => ac.isDelivered === true || ac.status === 'completed'
+        )
+      );
+
     return syncShipmentWithServerAndCloud(updated, {
       pendingNotifications,
-      onConfirmed:
-        updated.status === 'completed'
-          ? async () => {
-              await this.awardDeliveryPointsIfEligible(updated).catch((err) => {
-                recordMutationFailure('updateShipment.awardDeliveryPoints', err, { targetId: id });
-              });
-            }
-          : undefined,
+      onConfirmed: hasAnyDeliveredOrder
+        ? async () => {
+            await this.awardDeliveryPointsIfEligible(updated).catch((err) => {
+              recordMutationFailure('updateShipment.awardDeliveryPoints', err, { targetId: id });
+            });
+          }
+        : undefined,
     });
   },
 
@@ -3720,29 +3826,15 @@ export const TrackingAPI = {
       stages: updatedStages,
       updatedAt: now,
     };
+    updatedShipment.orders = ensureConsolidatedOrders(updatedShipment, LocalStore.getSettings() || undefined);
+    updatedShipment.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      updatedShipment.currentStageNumber,
+      updatedShipment.orders,
+      updatedShipment.status
+    );
 
     const updatedShipments = shipments.map((s) => (s.id === shipmentId ? updatedShipment : s));
     LocalStore.saveShipments(updatedShipments);
-
-    const [serverRes] = await Promise.allSettled([
-      fetch(`/api/shipments/${encodeURIComponent(shipmentId)}`, {
-        method: 'PUT',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(updatedShipment),
-      }),
-      FirebaseStore.saveShipment(updatedShipment),
-    ]);
-
-    if (serverRes.status === 'fulfilled' && serverRes.value.ok) {
-      try {
-        const serverSaved = await serverRes.value.json();
-        if (serverSaved && serverSaved.id) {
-          const list = LocalStore.getShipments();
-          LocalStore.saveShipments(list.map((s) => (s.id === shipmentId ? serverSaved : s)));
-          updatedShipment = serverSaved;
-        }
-      } catch {}
-    }
 
     LocalStore.saveEvent({
       id: `evt-ship-delay-${Date.now()}`,
@@ -3758,7 +3850,7 @@ export const TrackingAPI = {
     });
 
     // Strict ban: never dispatch delay notifications to customers
-    return updatedShipment;
+    return syncShipmentWithServerAndCloud(updatedShipment);
   },
 
   async triggerAutoTransitionCheck(): Promise<{
@@ -3844,6 +3936,12 @@ export const TrackingAPI = {
       status: mode === 'paused' ? 'paused' : shipment.status === 'paused' ? 'current' : shipment.status,
       updatedAt: now,
     };
+    updated.orders = ensureConsolidatedOrders(updated, LocalStore.getSettings() || undefined);
+    updated.consolidatedSyncStatus = computeConsolidatedSyncStatus(
+      updated.currentStageNumber,
+      updated.orders,
+      updated.status
+    );
 
     LocalStore.saveEvent({
       id: `evt-${Date.now()}`,
@@ -3859,16 +3957,7 @@ export const TrackingAPI = {
     const updatedList = shipments.map((s) => (s.id === shipmentId ? updated : s));
     LocalStore.saveShipments(updatedList);
 
-    await Promise.allSettled([
-      fetch(`/api/shipments/${encodeURIComponent(shipmentId)}`, {
-        method: 'PUT',
-        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(updated),
-      }),
-      FirebaseStore.saveShipment(updated),
-    ]);
-
-    return updated;
+    return syncShipmentWithServerAndCloud(updated);
   },
 
   async deleteShipment(id: string): Promise<boolean> {
@@ -4890,19 +4979,35 @@ export const TrackingAPI = {
           for (const ac of s.additionalCustomers) {
             if (ac.phone && ac.name) {
               const key = cleanPhoneNumber(ac.phone) || ac.phone;
-              if (!customerMap.has(key)) {
+              const acTot = Number(ac.totalAmount ?? ac.originalOrderPrice ?? 0);
+              const acPaid = Number(ac.paidAmount ?? 0);
+              const acRem =
+                ac.remainingAmount !== undefined
+                  ? Number(ac.remainingAmount)
+                  : Math.max(0, acTot - acPaid);
+              const existing = customerMap.get(key);
+              if (!existing) {
                 customerMap.set(key, {
                   id: ac.id || `cust-${key.slice(-6)}`,
                   name: ac.name,
                   phone: ac.phone,
-                  address: s.destination || '',
+                  address: ac.orderLocation || ac.deliveryAddress || s.destination || '',
                   createdAt: s.createdAt || new Date().toISOString(),
                   lastShipment: s.trackingNumber,
                   totalShipments: 1,
-                  totalAmount: 0,
-                  totalPaid: 0,
-                  totalRemaining: 0,
+                  totalAmount: acTot,
+                  totalPaid: acPaid,
+                  totalRemaining: acRem,
                 });
+              } else {
+                existing.totalShipments = (existing.totalShipments || 0) + 1;
+                if (!existing.lastShipment) existing.lastShipment = s.trackingNumber;
+                if (!existing.address && (ac.orderLocation || s.destination)) {
+                  existing.address = ac.orderLocation || s.destination;
+                }
+                existing.totalAmount = (existing.totalAmount || 0) + acTot;
+                existing.totalPaid = (existing.totalPaid || 0) + acPaid;
+                existing.totalRemaining = (existing.totalRemaining || 0) + acRem;
               }
             }
           }
@@ -4945,7 +5050,14 @@ export const TrackingAPI = {
     const customer = LocalStore.getCustomers().find((c) => c.id === id);
     if (!customer) return null;
     const shipments = LocalStore.getShipments().filter(
-      (s) => s.customerId === id || s.phone === customer.phone
+      (s) =>
+        s.customerId === id ||
+        isPhoneMatching(s.phone, customer.phone) ||
+        Boolean(
+          s.additionalCustomers?.some(
+            (ac) => ac.id === id || isPhoneMatching(ac.phone, customer.phone)
+          )
+        )
     );
     return { customer, shipments };
   },

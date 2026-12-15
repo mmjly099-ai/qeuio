@@ -158,7 +158,7 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
     const calcShipping = shippingCostAmount !== '' ? Number(shippingCostAmount) : undefined;
     const calcRem = calcTotal !== undefined ? Math.max(0, calcTotal - (calcPaid || 0)) : undefined;
 
-    const effectiveDelivered = Boolean(isDelivered || (currentStageNumber === 8 && !isPaused && !isDelayed));
+    const effectiveDelivered = Boolean(isDelivered);
 
     let finalStatus: ShipmentStatus = 'current';
     if (effectiveDelivered) {
@@ -219,6 +219,13 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
       isStageCustomized: shouldLockStage,
       excludeFromAutoSync: shouldLockStage,
       excludeReason: excludeReasonText,
+      isExceptionalOverride: shouldLockStage ? Boolean(customer.isExceptionalOverride) : false,
+      ...(shouldLockStage
+        ? {}
+        : {
+            exceptionalOverrideAt: undefined,
+            exceptionalOverrideBy: undefined,
+          }),
       updatedAt: now,
     };
 
@@ -425,7 +432,7 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   setCurrentStageNumber(val);
-                  if (val === 8 && !isPaused) setIsDelivered(true);
+                  if (val === 8 && !isPaused && !isDelayed) setIsDelivered(true);
                   else if (val < 8) setIsDelivered(false);
                   setExcludeFromAutoSync(true);
                 }}
@@ -461,7 +468,7 @@ export const EditConsolidatedCustomerModal: React.FC<EditConsolidatedCustomerMod
                     type="button"
                     onClick={() => {
                       setCurrentStageNumber(st.stageNumber);
-                      if (st.stageNumber === 8 && !isPaused) setIsDelivered(true);
+                      if (st.stageNumber === 8 && !isPaused && !isDelayed) setIsDelivered(true);
                       else if (st.stageNumber < 8) setIsDelivered(false);
                       setExcludeFromAutoSync(true);
                     }}

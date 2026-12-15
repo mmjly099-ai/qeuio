@@ -720,6 +720,13 @@ function buildPhoneToken(phone?: string): string | null {
   return clean.length >= 7 ? `last7:${clean.slice(-7)}` : `full:${clean}`;
 }
 
+export function buildOrderScopedTrackToken(trackingNumber?: string, orderId?: string): string | null {
+  const clean = cleanTrackLocal(trackingNumber || '');
+  const cleanOrder = (orderId || '').trim();
+  if (!clean || clean.length < 2 || !cleanOrder) return null;
+  return `${clean}#ORD:${cleanOrder}`;
+}
+
 export function buildPublicTrackingDocId(trackToken: string, phoneToken: string): string {
   return `trk_${sha256Hex(`${trackToken}::${phoneToken}`).slice(0, 48)}`;
 }
@@ -737,11 +744,21 @@ export function buildPublicPhoneDocId(phone?: string): string | null {
 export function getPublicTrackingCandidateIds(
   trackingNumber: string,
   phone?: string,
-  allowOpenFallback = false
+  allowOpenFallback = false,
+  orderId?: string
 ): string[] {
   const trackTokens = buildTrackingTokens(trackingNumber);
+  const orderScopedToken = buildOrderScopedTrackToken(trackingNumber, orderId);
   const pToken = buildPhoneToken(phone);
   const candidateIds: string[] = [];
+  if (orderScopedToken) {
+    if (pToken) {
+      candidateIds.push(buildPublicTrackingDocId(orderScopedToken, pToken));
+    }
+    if (allowOpenFallback || !pToken) {
+      candidateIds.push(buildPublicTrackingDocId(orderScopedToken, 'open'));
+    }
+  }
   if (pToken) {
     for (const t of trackTokens) {
       candidateIds.push(buildPublicTrackingDocId(t, pToken));
@@ -821,6 +838,9 @@ function clampShipmentForFirestore(shipment: Shipment): Shipment {
   if (!Array.isArray(cloned.orders)) delete cloned.orders;
   if (!Array.isArray(cloned.additionalCustomers)) delete cloned.additionalCustomers;
   if (!Array.isArray(cloned.stages)) cloned.stages = [];
+  if (!shipment.primaryOrderOverride) {
+    cloned.primaryOrderOverride = null;
+  }
   if (cloned.consolidatedSyncStatus && !validSyncStatuses.includes(cloned.consolidatedSyncStatus)) {
     delete cloned.consolidatedSyncStatus;
   }
@@ -1084,14 +1104,10 @@ function buildSanitizedPublicEntry(
   delete safeShipment.notes;
   delete safeShipment.primaryOrderOverride;
   if (Array.isArray(safeShipment.orders)) {
-    if (ownOrdersForPhone.length > 1) {
-      const prioritized = matchedOrder
-        ? [matchedOrder, ...ownOrdersForPhone.filter((o) => o.orderId !== matchedOrder.orderId)]
-        : ownOrdersForPhone;
-      safeShipment.orders = sanitizeForFirestore(prioritized.slice(0, 10));
-    } else {
-      safeShipment.orders = safeShipment.orders.slice(0, 1);
-    }
+    // firestore.rules enforces data.shipment.orders.size() <= 1 on /public_tracking
+    safeShipment.orders = matchedOrder
+      ? sanitizeForFirestore([matchedOrder])
+      : safeShipment.orders.slice(0, 1);
   } else {
     delete safeShipment.orders;
   }
@@ -1436,14 +1452,22 @@ export const FirebaseStore = {
         settings
       );
 
+      const orderScopedToken = buildOrderScopedTrackToken(
+        shipment.trackingNumber,
+        built.safeMatchedOrder?.orderId || matchedCustomer.orderId
+      );
+      const allTrackTokens = orderScopedToken
+        ? [orderScopedToken, ...trackTokens]
+        : trackTokens;
+
       const lookupIds = new Set<string>();
       if (pToken) {
-        for (const t of trackTokens) {
+        for (const t of allTrackTokens) {
           lookupIds.add(buildPublicTrackingDocId(t, pToken));
         }
       }
       if (allowOpenLookup) {
-        for (const t of trackTokens) {
+        for (const t of allTrackTokens) {
           lookupIds.add(buildPublicTrackingDocId(t, 'open'));
         }
       }
@@ -1684,7 +1708,9 @@ export const FirebaseStore = {
       const pToken = buildPhoneToken(matchedCustomer.phone);
       if (matchedCustomer.phone) affectedPhones.push(matchedCustomer.phone);
       const trackTokens = buildTrackingTokens(shipment.trackingNumber, ...orderNumbers);
-      for (const t of trackTokens) {
+      const orderScoped = buildOrderScopedTrackToken(shipment.trackingNumber, matchedCustomer.orderId);
+      const allTrackTokens = orderScoped ? [orderScoped, ...trackTokens] : trackTokens;
+      for (const t of allTrackTokens) {
         if (pToken) {
           const id = buildPublicTrackingDocId(t, pToken);
           deletes.push(
@@ -1730,28 +1756,15 @@ export const FirebaseStore = {
     result?: TrackingVerificationResult;
     error?: string;
   }> {
-    const trackTokens = buildTrackingTokens(trackingNumber);
     const pToken = buildPhoneToken(phone);
-
-    if (trackTokens.length === 0) {
-      return { found: false, reachable: true, statusCode: 400 };
-    }
-
-    const candidateIds: string[] = [];
-    if (pToken) {
-      for (const t of trackTokens) {
-        candidateIds.push(buildPublicTrackingDocId(t, pToken));
-      }
-    }
-    if (options?.allowOpenFallback || !pToken) {
-      for (const t of trackTokens) {
-        candidateIds.push(buildPublicTrackingDocId(t, 'open'));
-      }
-    }
-
-    const uniqueIds = Array.from(new Set(candidateIds));
+    const uniqueIds = getPublicTrackingCandidateIds(
+      trackingNumber,
+      phone,
+      Boolean(options?.allowOpenFallback || !pToken),
+      options?.orderId
+    );
     if (uniqueIds.length === 0) {
-      return { found: false, reachable: true, statusCode: 404 };
+      return { found: false, reachable: true, statusCode: 400 };
     }
 
     let anyResolved = false;
@@ -1770,14 +1783,29 @@ export const FirebaseStore = {
       const settled = await Promise.allSettled(uniqueIds.map((id) => readOne(id)));
 
       let matchedDoc: any = null;
+      let fallbackDoc: any = null;
       for (const item of settled) {
         if (item.status === 'fulfilled') {
           anyResolved = true;
-          if (item.value && item.value.shipment) {
-            matchedDoc = item.value;
-            break;
+          const docVal = item.value;
+          if (docVal && docVal.shipment) {
+            if (!fallbackDoc) fallbackDoc = docVal;
+            if (options?.orderId) {
+              const docOrderId = docVal.matchedOrder?.orderId || docVal.shipment?.orders?.[0]?.orderId;
+              const docOrderNum = docVal.matchedOrder?.orderNumber || docVal.shipment?.orders?.[0]?.orderNumber;
+              if (docOrderId === options.orderId || docOrderNum === options.orderId) {
+                matchedDoc = docVal;
+                break;
+              }
+            } else {
+              matchedDoc = docVal;
+              break;
+            }
           }
         }
+      }
+      if (!matchedDoc) {
+        matchedDoc = fallbackDoc;
       }
 
       if (!matchedDoc) {
@@ -1813,6 +1841,55 @@ export const FirebaseStore = {
         options.orderId !== matchedOrder.id &&
         options.orderId !== matchedOrder.orderNumber
       ) {
+        // Fallback: if this same verified phone owns another order on this consolidated shipment
+        // in /public_phone_tracking (e.g. legacy doc before #ORD re-publish), serve that exact own order.
+        if (phone) {
+          const phoneRes = await this.lookupPublicShipmentsByPhone(phone, { orderId: options.orderId }).catch(() => null);
+          const ownSibling = phoneRes?.shipments?.find(
+            (s) =>
+              (s.id === matchedDoc.shipment?.id ||
+                cleanTrackLocal(s.trackingNumber) === cleanTrackLocal(trackingNumber)) &&
+              (s.orderId === options.orderId ||
+                s.orders?.some((o) => o.orderId === options.orderId || o.orderNumber === options.orderId))
+          );
+          if (ownSibling) {
+            const sibOrder =
+              ownSibling.orders?.find(
+                (o) => o.orderId === options.orderId || o.orderNumber === options.orderId
+              ) || ownSibling.orders?.[0];
+            return {
+              found: true,
+              reachable: true,
+              statusCode: 200,
+              result: {
+                success: true,
+                statusCode: 200,
+                shipment: stripInvoiceFieldsFromShipment(ownSibling),
+                matchedCustomer: sibOrder
+                  ? stripInvoiceFieldsFromCustomer({
+                      id: sibOrder.customerId,
+                      orderId: sibOrder.orderId,
+                      name: sibOrder.customerName || ownSibling.customerName,
+                      phone: sibOrder.customerPhone || phone,
+                      customerOrderNumber: sibOrder.orderNumber,
+                      currentStageNumber: sibOrder.currentStageNumber,
+                      currentStage: sibOrder.currentStage,
+                      status: sibOrder.status,
+                      isDelivered: sibOrder.isDelivered,
+                      stages: sibOrder.stages,
+                    } as ShipmentCustomer)
+                  : stripInvoiceFieldsFromCustomer(matchedCust as ShipmentCustomer),
+                matchedOrder: sibOrder,
+                events: Array.isArray(matchedDoc.events)
+                  ? matchedDoc.events.filter((e: any) => !e.orderId || e.orderId === options.orderId)
+                  : [],
+                notifications: Array.isArray(matchedDoc.notifications)
+                  ? matchedDoc.notifications.filter((n: any) => !n.orderId || n.orderId === options.orderId)
+                  : [],
+              },
+            };
+          }
+        }
         return {
           found: true,
           reachable: true,
@@ -1825,7 +1902,8 @@ export const FirebaseStore = {
         options?.customerId &&
         matchedCust &&
         options.customerId !== matchedCust.id &&
-        options.customerId !== matchedOrder?.customerId
+        options.customerId !== matchedOrder?.customerId &&
+        !(options.customerId === 'primary' && matchedOrder?.isPrimary)
       ) {
         return {
           found: true,

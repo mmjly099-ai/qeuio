@@ -291,9 +291,16 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
         ? 'partial'
         : 'out_of_sync';
 
+    const uniquePhonesCount =
+      new Set(
+        [shipment.phone, ...(shipment.additionalCustomers || []).map((c) => c.phone)]
+          .map((p) => (p || '').replace(/\D/g, '').replace(/^00/, '').slice(-9))
+          .filter(Boolean)
+      ).size || (1 + (shipment.additionalCustomers?.length || 0));
+
     return {
       masterTrackingNumber: consolidatedMetrics?.masterTrackingNumber || shipment.trackingNumber,
-      customersCount: consolidatedMetrics?.customersCount ?? (1 + (shipment.additionalCustomers?.length || 0)),
+      customersCount: consolidatedMetrics?.customersCount ?? uniquePhonesCount,
       ordersCount: consolidatedMetrics?.ordersCount ?? normalizedOrders.length,
       currentStageNumber: shipment.currentStageNumber,
       currentStage: shipment.currentStage,
@@ -474,6 +481,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
   const allCustomers: Array<{
     id: string;
+    orderId?: string;
     isPrimary: boolean;
     name: string;
     phone: string;
@@ -521,6 +529,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
       return {
         id: shipment.customerId || 'primary',
+        orderId: pOverride?.orderId || shipment.orderId || `ord-${shipment.id}-primary`,
         isPrimary: true,
         name: shipment.customerName,
         phone: shipment.phone,
@@ -565,6 +574,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
       return {
         id: c.id,
+        orderId: c.orderId || `ord-${shipment.id}-${c.id}`,
         isPrimary: false,
         name: c.name,
         phone: c.phone,
@@ -800,11 +810,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
       const nextStageName = isDelivered ? 'تم التسليم بنجاح' : (updatedCust.currentStage || stageConf.stageName);
 
       const shouldKeepPrimaryOverride = Boolean(
-        updatedCust.isExceptionalOverride ||
-          shipment.primaryOrderOverride?.isExceptionalOverride ||
-          (updatedCust.excludeFromAutoSync &&
-            (shipment.additionalCustomers?.length || 0) > 0 &&
-            (targetStageNum !== shipment.currentStageNumber || nextStatus !== shipment.status))
+        updatedCust.excludeFromAutoSync ||
+          (updatedCust.isExceptionalOverride && updatedCust.excludeFromAutoSync !== false)
       );
 
       const primaryUpdates: Partial<Shipment> = {
@@ -870,7 +877,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
               createdAt: shipment.primaryOrderOverride?.createdAt || shipment.createdAt || now,
               updatedAt: now,
             }
-          : undefined,
+          : (null as any),
         ...(isDelivered && !shouldKeepPrimaryOverride
           ? {
               deliveredAt: shipment.deliveredAt || now,
@@ -1019,7 +1026,8 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     targetStage: number,
     isDelivered?: boolean,
     customStatus?: ShipmentStatus,
-    silent: boolean = inlineSilent
+    silent: boolean = inlineSilent,
+    orderId?: string
   ) => {
     const isCompleted =
       targetStage === 8 &&
@@ -1048,15 +1056,20 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
     try {
       if (isConsolidated) {
-        const indRes = await TrackingAPI.updateIndividualConsolidatedOrder(shipment.id, customerId, {
-          mode: 'individual',
-          targetCustomerId: customerId,
-          targetStageNumber: targetStage,
-          markAsDelivered: isDelivered !== undefined ? isDelivered : isCompleted,
-          targetStatus: customStatus || (isCompleted ? 'completed' : 'current'),
-          silent,
-          adminName,
-        });
+        const indRes = await TrackingAPI.updateIndividualConsolidatedOrder(
+          shipment.id,
+          orderId || customerId,
+          {
+            mode: 'individual',
+            targetOrderId: orderId,
+            targetCustomerId: customerId,
+            targetStageNumber: targetStage,
+            markAsDelivered: isDelivered !== undefined ? isDelivered : isCompleted,
+            targetStatus: customStatus || (isCompleted ? 'completed' : 'current'),
+            silent,
+            adminName,
+          }
+        );
         if (!indRes.success || !indRes.shipment) {
           onShipmentUpdated(prevShipment);
           setFormValidationNotice(indRes.error || 'تعذر تأكيد حفظ تحديث مرحلة الطلب.');
@@ -1303,7 +1316,11 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
     }
   };
 
-  const handleToggleDelivered = async (customerSubId: string, currentStatus: boolean) => {
+  const handleToggleDelivered = async (
+    customerSubId: string,
+    currentStatus: boolean,
+    orderId?: string
+  ) => {
     const prevShipment = shipment;
     setFormValidationNotice(null);
     const isPrimaryTarget =
@@ -1341,15 +1358,20 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
     try {
       if (isConsolidated) {
-        const indRes = await TrackingAPI.updateIndividualConsolidatedOrder(shipment.id, resolvedTargetId, {
-          mode: 'individual',
-          targetCustomerId: resolvedTargetId,
-          targetStageNumber: targetStageNum,
-          markAsDelivered: nextDelivered,
-          targetStatus: nextDelivered ? 'completed' : 'current',
-          silent: inlineSilent,
-          adminName,
-        });
+        const indRes = await TrackingAPI.updateIndividualConsolidatedOrder(
+          shipment.id,
+          orderId || resolvedTargetId,
+          {
+            mode: 'individual',
+            targetOrderId: orderId,
+            targetCustomerId: resolvedTargetId,
+            targetStageNumber: targetStageNum,
+            markAsDelivered: nextDelivered,
+            targetStatus: nextDelivered ? 'completed' : 'current',
+            silent: inlineSilent,
+            adminName,
+          }
+        );
         if (!indRes.success || !indRes.shipment) {
           onShipmentUpdated(prevShipment);
           setFormValidationNotice(indRes.error || 'تعذر تأكيد تحديث حالة التسليم في قاعدة البيانات.');
@@ -2232,12 +2254,13 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                 const emoji = getStageEmoji(cust.currentStageNumber);
                 const targetId = cust.isPrimary ? 'primary' : cust.id;
                 const isEditingStage = editingCustomerStageId === targetId;
-                const linkedOrder = normalizedOrders.find(
-                  (o) =>
-                    (cust.isPrimary && o.isPrimary) ||
-                    o.customerId === cust.id ||
-                    (cust.phone && o.customerPhone === cust.phone)
-                );
+                const linkedOrder = cust.isPrimary
+                  ? normalizedOrders.find((o) => o.isPrimary)
+                  : normalizedOrders.find(
+                      (o) =>
+                        !o.isPrimary &&
+                        ((cust.orderId && o.orderId === cust.orderId) || o.customerId === cust.id)
+                    );
                 const isOrderInSync = linkedOrder
                   ? linkedOrder.currentStageNumber === shipment.currentStageNumber &&
                     !liveMetricsSummary.outOfSyncOrderIds.includes(linkedOrder.orderId)
@@ -2497,6 +2520,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                             if (cust.isPrimary) {
                               setEditingCustomer({
                                 id: 'primary',
+                                orderId: cust.orderId,
                                 name: shipment.customerName,
                                 phone: shipment.phone,
                                 orderLocation: shipment.orderLocation || shipment.destination,
@@ -2520,8 +2544,12 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                 isDelivered: cust.isDelivered,
                                 deliveryDate: cust.deliveryDate,
                                 stages: cust.stages,
-                                isStageCustomized: cust.isExceptionalOverride,
-                                excludeFromAutoSync: cust.isExceptionalOverride,
+                                isStageCustomized: Boolean(cust.isExceptionalOverride),
+                                excludeFromAutoSync: Boolean(cust.isExceptionalOverride),
+                                isExceptionalOverride: cust.isExceptionalOverride,
+                                exceptionalOverrideAt: cust.exceptionalOverrideAt,
+                                exceptionalOverrideBy: cust.exceptionalOverrideBy,
+                                exceptionalNote: cust.exceptionalNote,
                               });
                             } else {
                               const found = shipment.additionalCustomers?.find((c) => c.id === cust.id);
@@ -2584,7 +2612,13 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
 
                         {/* Toggle Delivery Status */}
                         <button
-                          onClick={() => handleToggleDelivered(targetId, !!cust.isDelivered)}
+                          onClick={() =>
+                            handleToggleDelivered(
+                              targetId,
+                              !!cust.isDelivered,
+                              linkedOrder?.orderId || cust.orderId
+                            )
+                          }
                           className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer border ${
                             cust.isDelivered
                               ? 'bg-white border-slate-300 text-[#1A3668]'
@@ -2697,7 +2731,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                             <select
                               value={cust.currentStageNumber}
                               onChange={(e) =>
-                                handleUpdateCustomerStage(targetId, Number(e.target.value), undefined, undefined, inlineSilent)
+                                handleUpdateCustomerStage(
+                                  targetId,
+                                  Number(e.target.value),
+                                  undefined,
+                                  undefined,
+                                  inlineSilent,
+                                  linkedOrder?.orderId || cust.orderId
+                                )
                               }
                               disabled={isSaving}
                               className="h-8 px-2.5 rounded-lg bg-white border border-slate-300 font-bold text-[#1A3668]"
@@ -2714,7 +2755,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                             <button
                               type="button"
                               onClick={() =>
-                                handleUpdateCustomerStage(targetId, cust.currentStageNumber, false, 'current', inlineSilent)
+                                handleUpdateCustomerStage(
+                                  targetId,
+                                  cust.currentStageNumber,
+                                  false,
+                                  'current',
+                                  inlineSilent,
+                                  linkedOrder?.orderId || cust.orderId
+                                )
                               }
                               disabled={isSaving}
                               className={`px-2 py-1 rounded-lg border font-bold cursor-pointer ${
@@ -2728,7 +2776,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                             <button
                               type="button"
                               onClick={() =>
-                                handleUpdateCustomerStage(targetId, cust.currentStageNumber, false, 'paused', true)
+                                handleUpdateCustomerStage(
+                                  targetId,
+                                  cust.currentStageNumber,
+                                  false,
+                                  'paused',
+                                  true,
+                                  linkedOrder?.orderId || cust.orderId
+                                )
                               }
                               disabled={isSaving}
                               className={`px-2 py-1 rounded-lg border font-bold cursor-pointer ${
@@ -2770,7 +2825,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                               <button
                                 type="button"
                                 onClick={() =>
-                                  handleUpdateCustomerStage(targetId, cust.currentStageNumber + 1, undefined, undefined, inlineSilent)
+                                  handleUpdateCustomerStage(
+                                    targetId,
+                                    cust.currentStageNumber + 1,
+                                    undefined,
+                                    undefined,
+                                    inlineSilent,
+                                    linkedOrder?.orderId || cust.orderId
+                                  )
                                 }
                                 disabled={isSaving}
                                 className="px-3 py-1.5 rounded-lg bg-[#C5A059] text-[#1A3668] font-bold flex items-center gap-1 hover:opacity-90 cursor-pointer"
@@ -2934,6 +2996,7 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                   const baseCust = cust.isPrimary
                                     ? {
                                         id: 'primary',
+                                        orderId: cust.orderId,
                                         name: shipment.customerName,
                                         phone: shipment.phone,
                                         orderDate: shipment.orderDate,
@@ -2946,11 +3009,14 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                         deliveryDate: cust.deliveryDate,
                                         stages: cust.stages,
                                         isExceptionalOverride: cust.isExceptionalOverride,
+                                        exceptionalOverrideAt: cust.exceptionalOverrideAt,
+                                        exceptionalOverrideBy: cust.exceptionalOverrideBy,
                                         exceptionalNote: cust.exceptionalNote,
                                         differsFromMasterStage: cust.differsFromMasterStage,
                                       }
                                     : shipment.additionalCustomers?.find((c) => c.id === cust.id) || {
                                         id: cust.id,
+                                        orderId: cust.orderId,
                                         name: cust.name,
                                         phone: cust.phone,
                                         currentStageNumber: cust.currentStageNumber,
@@ -2978,6 +3044,9 @@ export const ConsolidatedCustomersModal: React.FC<ConsolidatedCustomersModalProp
                                     notes: inlineDraft.notes.trim() || undefined,
                                     excludeFromAutoSync: inlineDraft.excludeFromAutoSync,
                                     isStageCustomized: inlineDraft.excludeFromAutoSync,
+                                    isExceptionalOverride: inlineDraft.excludeFromAutoSync
+                                      ? Boolean(baseCust.isExceptionalOverride || cust.isPrimary)
+                                      : false,
                                   });
                                   setEditingCustomerStageId(null);
                                   setInlineDraft(null);

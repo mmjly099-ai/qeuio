@@ -1855,16 +1855,22 @@ export function updateIndividualOrderStage(
   const targetOrderId = options.targetOrderId?.trim();
   const targetCustomerId = options.targetCustomerId?.trim();
 
-  const matchedOrder = allOrders.find((o) => {
-    if (targetOrderId && (o.orderId === targetOrderId || o.id === targetOrderId || o.orderNumber === targetOrderId)) {
-      return true;
-    }
-    if (targetCustomerId) {
-      if (targetCustomerId === 'primary' && o.isPrimary) return true;
-      if (o.customerId === targetCustomerId) return true;
-    }
-    return false;
-  });
+  const matchedOrder =
+    (targetOrderId
+      ? allOrders.find(
+          (o) =>
+            o.orderId === targetOrderId ||
+            o.id === targetOrderId ||
+            o.orderNumber === targetOrderId
+        )
+      : undefined) ||
+    (targetCustomerId
+      ? allOrders.find(
+          (o) =>
+            (targetCustomerId === 'primary' && o.isPrimary) ||
+            (!o.isPrimary && o.customerId === targetCustomerId)
+        ) || allOrders.find((o) => o.customerId === targetCustomerId)
+      : undefined);
 
   if (!matchedOrder) {
     return {
@@ -1987,8 +1993,9 @@ export function updateIndividualOrderStage(
     const currentSubs = shipment.additionalCustomers || [];
     updatedShipment.additionalCustomers = currentSubs.map((ac) => {
       const isMatch =
-        ac.id === matchedOrder.customerId ||
-        (ac.orderId && ac.orderId === matchedOrder.orderId);
+        ac.orderId && matchedOrder.orderId
+          ? ac.orderId === matchedOrder.orderId
+          : ac.id === matchedOrder.customerId;
       if (!isMatch) {
         return ac;
       }
