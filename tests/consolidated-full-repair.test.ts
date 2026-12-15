@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { ServerDatabase } from '../server/db';
 import { createApp } from '../server';
-import { DEFAULT_STAGE_CONFIG, DEFAULT_LOYALTY_SETTINGS } from '../src/data/initialData';
+import { DEFAULT_STAGE_CONFIG } from '../src/data/initialData';
 import {
   buildUnifiedTimelineStages,
   computeConsolidatedSyncStatus,
@@ -14,7 +14,7 @@ import {
   revertConsolidatedSelectionStage,
   resolveEffectiveShipmentForCustomer,
 } from '../src/utils/stageEngine';
-import { isDeliveryRewardAlreadyAwarded } from '../src/utils/loyaltyEngine';
+import { DEFAULT_LOYALTY_SETTINGS, isDeliveryRewardAlreadyAwarded } from '../src/utils/loyaltyEngine';
 import { deduplicateCustomerShipmentsByTracking } from '../src/services/customerShipmentsCache';
 import { TrackingAPI } from '../src/services/api';
 import { LocalStore } from '../src/services/storage';
@@ -44,7 +44,6 @@ function makeConsolidatedTestShipment(now = '2026-12-01T10:00:00.000Z'): Shipmen
     status: 'current',
     isDelivered: false,
     itemsCount: 2,
-    piecesCount: 2,
     notes: 'ملاحظة أصلية للعميلة سارة',
     orderLocation: 'صنعاء، اليمن',
     updatedAt: now,
@@ -61,7 +60,6 @@ function makeConsolidatedTestShipment(now = '2026-12-01T10:00:00.000Z'): Shipmen
     status: 'current',
     isDelivered: false,
     itemsCount: 3,
-    piecesCount: 3,
     notes: 'ملاحظة أصلية للعميلة فاطمة',
     orderLocation: 'عدن، اليمن',
     updatedAt: now,
@@ -78,7 +76,6 @@ function makeConsolidatedTestShipment(now = '2026-12-01T10:00:00.000Z'): Shipmen
     status: 'current',
     isDelivered: false,
     itemsCount: 4,
-    piecesCount: 4,
     notes: 'طلب ثاني لنفس رقم العميل الرئيسي',
     orderLocation: 'صنعاء، اليمن',
     updatedAt: now,
@@ -613,7 +610,7 @@ describe('TOP STORE Consolidated Shipments — Full Repair Verification Suite', 
       controlMode: 'automatic',
       version: 1,
       syncVersion: 1,
-      stages: buildUnifiedTimelineStages([], 4, 'current', undefined, now),
+      stages: buildUnifiedTimelineStages([], 4, 'current', undefined, now, 'Shenzhen, China', 'صنعاء، اليمن', false),
     };
 
     const createRes = await rawApiFetch('/api/shipments', {
@@ -631,8 +628,7 @@ describe('TOP STORE Consolidated Shipments — Full Repair Verification Suite', 
         currentStage: 'تم التسليم بنجاح',
         status: 'completed',
         deliveredAt: now,
-      },
-      'مدير النظام'
+      }
     );
 
     expect(deliveredSingle).not.toBeNull();
